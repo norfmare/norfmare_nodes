@@ -1,0 +1,14 @@
+faster-whisper>=1.0.3
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12==9.*; sys_platform == "win32"
+librosa>=0.10.0
+# norfmare_aroll requirements
+# These are almost always already present in a ComfyUI environment.
+numpy>=1.23
+Pillow>=9.0
+opencv-python>=4.6
+# Optional - only needed for anchor_mode = "face" / "sidecar_or_face":
+# mediapipe>=0.10
+#
+# External (NOT pip): Rhubarb Lip Sync binary + ffmpeg on PATH.
+#   Rhubarb: https://github.com/DanielSWolf/rhubarb-lip-sync/releases
