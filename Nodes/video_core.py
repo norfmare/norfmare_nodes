@@ -1180,7 +1180,8 @@ def build_ass_text(
     style: dict,
     caption_mode: str = "segment",
 ) -> str:
-    res_x, res_y = 1080, 1920
+    res_x = int(style.get("play_res_x", 1080))
+    res_y = int(style.get("play_res_y", 1920))
     align = _ALIGN.get(style.get("position", "bottom"), 2)
     primary = _hex_to_ass(style.get("primary_color", "#FFFFFF"))
     outline = _hex_to_ass(style.get("outline_color", "#000000"))
@@ -1188,13 +1189,14 @@ def build_ass_text(
     size = int(style.get("font_size", 96))
     ow = float(style.get("outline_width", 4))
     margin_v = int(style.get("margin_v", 220))
+    margin_h = int(style.get("margin_h", 80))
 
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
         f"PlayResX: {res_x}\n"
         f"PlayResY: {res_y}\n"
-        "WrapStyle: 2\n"
+        "WrapStyle: 0\n"
         "ScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
@@ -1202,7 +1204,7 @@ def build_ass_text(
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Norfmare,{font},{size},{primary},&H000000FF,{outline},&H64000000,"
-        f"-1,0,0,0,100,100,0,0,1,{ow},0,{align},80,80,{margin_v},1\n\n"
+        f"-1,0,0,0,100,100,0,0,1,{ow},0,{align},{margin_h},{margin_h},{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -1248,6 +1250,7 @@ def plan_and_write_shorts(
     min_s: float = 15.0,
     max_s: float = 180.0,
     caption_mode: str = "segment",
+    write_captions: bool = True,
     source_path: Path | None = None,
     has_video: bool = True,
     render_clips: bool = True,
@@ -1279,10 +1282,14 @@ def plan_and_write_shorts(
         base = _safe_name(p["title"], idx)
 
         # caption file (times relative to the short's start)
-        within = [s for s in segments if _bounds(s)[1] > snap_s and _bounds(s)[0] < snap_e]
-        (out_dir / (base + ".ass")).write_text(
-            build_ass_text(within, snap_s, style, caption_mode), encoding="utf-8"
-        )
+        caption_path = ""
+        if write_captions:
+            ass_file = out_dir / (base + ".ass")
+            within = [s for s in segments if _bounds(s)[1] > snap_s and _bounds(s)[0] < snap_e]
+            ass_file.write_text(
+                build_ass_text(within, snap_s, style, caption_mode), encoding="utf-8"
+            )
+            caption_path = str(ass_file.resolve())
 
         # the actual cut clip
         clip_path = ""
@@ -1305,13 +1312,14 @@ def plan_and_write_shorts(
         records.append({
             "index": idx, "title": p["title"], "start": snap_s, "end": snap_e,
             "duration": dur, "clip": clip_path,
-            "captions": str((out_dir / (base + ".ass")).resolve()), "warnings": warns,
+            "captions": caption_path, "warnings": warns,
         })
         wtxt = ("  ⚠ " + "; ".join(warns)) if warns else ""
         clipname = (base + (".mp4" if has_video else ".wav")) if clip_path else "(no clip)"
+        capname = (base + ".ass") if caption_path else "(no captions)"
         summary_lines.append(
             f"{idx:02d}. {format_timecode(snap_s)} → {format_timecode(snap_e)}  "
-            f"({dur:.1f}s)  {p['title']}{wtxt}\n     clip: {clipname}   captions: {base}.ass"
+            f"({dur:.1f}s)  {p['title']}{wtxt}\n     clip: {clipname}   captions: {capname}"
         )
 
     return ("\n".join(summary_lines) + "\n", records)

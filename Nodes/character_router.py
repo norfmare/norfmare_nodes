@@ -1,65 +1,131 @@
 """
-character_router.py  -- module of the norfmare_nodes pack.
+character_router.py  -- module of the norfmare_nodes pack (lives in Nodes/).
 
-Keeps a library of named character reference images and, per shot, outputs only
-the characters present (capped, protagonist-first) plus an addressable
-"image 1 is ... image 2 is ..." binding string for Flux multi-reference prompts.
+Filename-driven reference router for LTX-2.3 MSR.
 
-Register it in the pack __init__.py the same way as the others:
+Two folders, one for characters, one for backgrounds. Drop in as many images as
+you like; unique names only. Belt + suspenders categorisation: a file counts as a
+character only if it's in the characters folder AND its name starts with
+char_prefix; a background only if it's in the backgrounds folder AND starts with
+bg_prefix. The filename minus its prefix and extension is the TAG.
 
-    from .character_router import (
-        NODE_CLASS_MAPPINGS as _CR_CLASSES,
-        NODE_DISPLAY_NAME_MAPPINGS as _CR_NAMES,
-    )
-    NODE_CLASS_MAPPINGS.update(_CR_CLASSES)
-    NODE_DISPLAY_NAME_MAPPINGS.update(_CR_NAMES)
+The prompt decides the cast. The node scans prompt_text for each tag (whole word,
+case-insensitive; underscores also match spaces). Every character tag found is
+loaded as a reference -- up to 4, ordered by first mention. Exactly one background
+is expected. Outputs four discrete subject slots + one background; unused subject
+slots output nothing so MSR's optional inputs 1-4 skip them.
+
+RESOLUTION: set ref_width / ref_height to the SAME width/height as your Licon MSR
+node so MSR doesn't resize (and distort) the references a second time. resize_mode:
+  pad     - fit the whole drawing inside the frame, letterbox the rest. Never crops.
+  crop    - scale to fill the frame, centre-crop the overflow. Fills, may trim edges.
+  stretch - force to exactly W x H. Fills, may distort aspect.
+pad_color accepts white / grey / black or a hex like #E8731C (match your orange to
+hide letterbox bars).
 """
 
 import os
 import re
-import json
 import numpy as np
 import torch
 from PIL import Image
 
-try:
-    import folder_paths  # ComfyUI
-    _INPUT_DIR = folder_paths.get_input_directory()
-except Exception:
-    _INPUT_DIR = None
-
-_PAD = {"white": (255, 255, 255), "grey": (128, 128, 128), "black": (0, 0, 0)}
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+_MAX_SUBJECTS = 4
 
 
-def _resolve_dir(path):
-    """Resolve a library path: absolute, else relative to ComfyUI/input, else cwd."""
-    if not path:
-        return None
-    if os.path.isabs(path):
-        return path
-    cands = []
-    if _INPUT_DIR:
-        cands.append(os.path.join(_INPUT_DIR, path))
-    cands.append(os.path.abspath(path))
-    for c in cands:
-        if os.path.isdir(c):
-            return c
-    return cands[0]
+def _clean_path(p):
+    return p.strip().strip('"').strip("'") if p else ""
 
 
-def _load_image_tensor(path, size, pad_rgb):
-    """Load -> fit within size -> pad to a square so refs of different sizes batch."""
-    img = Image.open(path).convert("RGB")
-    img.thumbnail((size, size), Image.LANCZOS)
-    canvas = Image.new("RGB", (size, size), pad_rgb)
-    canvas.paste(img, ((size - img.width) // 2, (size - img.height) // 2))
-    arr = np.asarray(canvas).astype(np.float32) / 255.0
-    return torch.from_numpy(arr).unsqueeze(0)  # [1, size, size, 3]
+def _parse_color(s):
+    s = (s or "").strip().lower()
+    named = {"white": (255, 255, 255), "grey": (128, 128, 128),
+             "gray": (128, 128, 128), "black": (0, 0, 0)}
+    if s in named:
+        return named[s]
+    if s.startswith("#"):
+        s = s[1:]
+    if len(s) == 6:
+        try:
+            return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            pass
+    return (255, 255, 255)
 
 
-def _blank_tensor(size, pad_rgb):
-    arr = np.full((size, size, 3), np.array(pad_rgb, dtype=np.float32) / 255.0, dtype=np.float32)
+def _list_image_files(folder):
+    if not folder or not os.path.isdir(folder):
+        return []
+    return sorted(
+        f for f in os.listdir(folder)
+        if f.lower().endswith(_IMAGE_EXTS) and os.path.isfile(os.path.join(folder, f))
+    )
+
+
+def _collect_tags(folder, prefix):
+    tags, skipped = {}, []
+    prefix_low = (prefix or "").lower()
+    for f in _list_image_files(folder):
+        stem = os.path.splitext(f)[0]
+        low = stem.lower()
+        if prefix_low:
+            if not low.startswith(prefix_low):
+                skipped.append(f)
+                continue
+            tag = stem[len(prefix):]
+        else:
+            tag = stem
+        tag = tag.strip().lower()
+        if tag:
+            tags[tag] = os.path.join(folder, f)
+    return tags, skipped
+
+
+def _first_mention(tag, text_low):
+    best = None
+    for variant in {tag, tag.replace("_", " ")}:
+        if not variant:
+            continue
+        m = re.search(r"(?<!\w)" + re.escape(variant) + r"(?!\w)", text_low)
+        if m and (best is None or m.start() < best):
+            best = m.start()
+    return best
+
+
+def _resize_to(img, w, h, mode, pad_rgb):
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        base = Image.new("RGBA", img.size, pad_rgb + (255,))
+        img = Image.alpha_composite(base, img).convert("RGB")
+    else:
+        img = img.convert("RGB")
+
+    if mode == "stretch":
+        out = img.resize((w, h), Image.LANCZOS)
+    elif mode == "crop":
+        scale = max(w / img.width, h / img.height)
+        nw, nh = max(1, round(img.width * scale)), max(1, round(img.height * scale))
+        img2 = img.resize((nw, nh), Image.LANCZOS)
+        left, top = (nw - w) // 2, (nh - h) // 2
+        out = img2.crop((left, top, left + w, top + h))
+    else:  # pad (default)
+        scale = min(w / img.width, h / img.height)
+        nw, nh = max(1, round(img.width * scale)), max(1, round(img.height * scale))
+        img2 = img.resize((nw, nh), Image.LANCZOS)
+        out = Image.new("RGB", (w, h), pad_rgb)
+        out.paste(img2, ((w - nw) // 2, (h - nh) // 2))
+
+    arr = np.asarray(out).astype(np.float32) / 255.0
     return torch.from_numpy(arr).unsqueeze(0)
+
+
+def _load(path, w, h, mode, pad_rgb):
+    try:
+        return _resize_to(Image.open(path), w, h, mode, pad_rgb)
+    except Exception as e:
+        print(f"[CharacterRouterNorfmare] WARNING could not load {path}: {e}")
+        return None
 
 
 class CharacterRouterNorfmare:
@@ -67,123 +133,92 @@ class CharacterRouterNorfmare:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "library_path": ("STRING", {"default": "characters", "multiline": False}),
-                "selection": ("STRING", {"default": "dorkboy, wizard", "multiline": True}),
-                "max_characters": ("INT", {"default": 3, "min": 1, "max": 8}),
-                "ref_size": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 64}),
+                "characters_path": ("STRING", {"default": "characters", "placeholder": "folder of char_*.png"}),
+                "backgrounds_path": ("STRING", {"default": "backgrounds", "placeholder": "folder of bg_*.png"}),
+                "prompt_text": ("STRING", {"forceInput": True, "tooltip": "Wire the cycler's active_scenario output here."}),
+                "ref_width": ("INT", {"default": 1024, "min": 64, "max": 4096, "step": 8, "tooltip": "Match your MSR node's width."}),
+                "ref_height": ("INT", {"default": 1024, "min": 64, "max": 4096, "step": 8, "tooltip": "Match your MSR node's height."}),
             },
             "optional": {
-                "manifest_path": ("STRING", {"default": "characters.json", "multiline": False}),
-                "auto_tag": ("BOOLEAN", {"default": False}),
-                "prompt_text": ("STRING", {"default": "", "multiline": True}),
-                "pad_color": (["white", "grey", "black"], {"default": "white"}),
+                "resize_mode": (["pad", "crop", "stretch"], {"default": "pad"}),
+                "char_prefix": ("STRING", {"default": "char_"}),
+                "bg_prefix": ("STRING", {"default": "bg_"}),
+                "pad_color": ("STRING", {"default": "white", "tooltip": "white / grey / black or a hex like #E8731C"}),
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "STRING", "STRING", "INT")
-    RETURN_NAMES = ("references", "binding", "names", "count")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE", "STRING", "STRING", "INT")
+    RETURN_NAMES = ("subject_1", "subject_2", "subject_3", "subject_4", "background", "binding", "names", "count")
     FUNCTION = "route"
     CATEGORY = "Norfmare/Characters"
 
-    # ---------------------------------------------------------------
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
 
-    def _load_manifest(self, lib_dir, manifest_path):
-        """key -> {file, anchor, priority, aliases}. Falls back to a folder scan."""
-        manifest = {}
-        mpath = None
-        if manifest_path:
-            mpath = manifest_path if os.path.isabs(manifest_path) else (
-                os.path.join(lib_dir, manifest_path) if lib_dir else manifest_path)
-        if mpath and os.path.isfile(mpath):
-            with open(mpath, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            for i, (key, v) in enumerate(raw.items()):
-                v = v or {}
-                k = key.lower()
-                manifest[k] = {
-                    "file": v.get("file", key + ".png"),
-                    "anchor": v.get("anchor", key),
-                    "priority": int(v.get("priority", i)),
-                    "aliases": [a.lower() for a in v.get("aliases", [])] + [k],
-                }
-            return manifest
-        if lib_dir and os.path.isdir(lib_dir):
-            exts = (".png", ".jpg", ".jpeg", ".webp")
-            for i, fn in enumerate(sorted(f for f in os.listdir(lib_dir) if f.lower().endswith(exts))):
-                k = os.path.splitext(fn)[0].lower()
-                manifest[k] = {"file": fn, "anchor": k, "priority": i, "aliases": [k]}
-        return manifest
+    def route(self, characters_path, backgrounds_path, prompt_text, ref_width, ref_height,
+              resize_mode="pad", char_prefix="char_", bg_prefix="bg_", pad_color="white"):
+        pad_rgb = _parse_color(pad_color)
+        char_dir = _clean_path(characters_path)
+        bg_dir = _clean_path(backgrounds_path)
+        text_low = (prompt_text or "").lower()
 
-    def _match_keys(self, manifest, text):
-        """Keys whose name/alias appears as a whole word in text (for auto_tag)."""
-        hits, low = [], text.lower()
-        for key, meta in manifest.items():
-            for alias in meta["aliases"]:
-                if re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", low):
-                    hits.append(key)
-                    break
-        return hits
+        char_tags, char_skipped = _collect_tags(char_dir, char_prefix)
+        bg_tags, bg_skipped = _collect_tags(bg_dir, bg_prefix)
+        for f in char_skipped:
+            print(f"[CharacterRouterNorfmare] WARNING '{f}' in characters folder lacks prefix '{char_prefix}'; skipped")
+        for f in bg_skipped:
+            print(f"[CharacterRouterNorfmare] WARNING '{f}' in backgrounds folder lacks prefix '{bg_prefix}'; skipped")
 
-    # ---------------------------------------------------------------
+        char_hits = []
+        for tag, path in char_tags.items():
+            pos = _first_mention(tag, text_low)
+            if pos is not None:
+                char_hits.append((pos, tag, path))
+        char_hits.sort(key=lambda x: x[0])
+        if len(char_hits) > _MAX_SUBJECTS:
+            dropped = [t for _, t, _ in char_hits[_MAX_SUBJECTS:]]
+            print(f"[CharacterRouterNorfmare] WARNING {len(char_hits)} characters matched; keeping first {_MAX_SUBJECTS}, dropped: {dropped}")
+            char_hits = char_hits[:_MAX_SUBJECTS]
 
-    def route(self, library_path, selection, max_characters, ref_size,
-              manifest_path="characters.json", auto_tag=False, prompt_text="",
-              pad_color="white"):
-        lib_dir = _resolve_dir(library_path)
-        manifest = self._load_manifest(lib_dir, manifest_path)
-        pad_rgb = _PAD.get(pad_color, (255, 255, 255))
+        bg_hits = []
+        for tag, path in bg_tags.items():
+            pos = _first_mention(tag, text_low)
+            if pos is not None:
+                bg_hits.append((pos, tag, path))
+        bg_hits.sort(key=lambda x: x[0])
+        if len(bg_hits) == 0:
+            print("[CharacterRouterNorfmare] WARNING no background tag matched this prompt")
+        elif len(bg_hits) > 1:
+            print(f"[CharacterRouterNorfmare] WARNING {len(bg_hits)} backgrounds matched ({[t for _, t, _ in bg_hits]}); using first: {bg_hits[0][1]}")
 
-        # 1) which characters are wanted
-        if auto_tag and prompt_text.strip():
-            wanted = self._match_keys(manifest, prompt_text)
-        else:
-            wanted = []
-            for tok in selection.replace("\n", ",").split(","):
-                tok = tok.strip().lower()
-                if not tok:
-                    continue
-                resolved = next((key for key, meta in manifest.items()
-                                 if tok == key or tok in meta["aliases"]), None)
-                wanted.append(resolved or tok)
-
-        # de-dupe, keep order
-        seen = set()
-        wanted = [k for k in wanted if not (k in seen or seen.add(k))]
-
-        # 2) order protagonist-first (lowest priority number), then cap
-        wanted.sort(key=lambda k: manifest.get(k, {}).get("priority", 9999))
-        dropped = wanted[max_characters:]
-        chosen = wanted[:max_characters]
-
-        # 3) load + build binding
-        tensors, names, binding_parts, missing = [], [], [], []
-        for i, key in enumerate(chosen, 1):
-            meta = manifest.get(key)
-            if not meta:
-                missing.append(key)
+        subjects = [None, None, None, None]
+        names, binding_parts = [], []
+        slot = 0
+        for _, tag, path in char_hits:
+            tensor = _load(path, ref_width, ref_height, resize_mode, pad_rgb)
+            if tensor is None:
                 continue
-            fpath = meta["file"]
-            if not os.path.isabs(fpath) and lib_dir:
-                fpath = os.path.join(lib_dir, fpath)
-            if not os.path.isfile(fpath):
-                missing.append(key)
-                continue
-            tensors.append(_load_image_tensor(fpath, ref_size, pad_rgb))
-            names.append(key)
-            binding_parts.append(f"image {i} is {meta.get('anchor', key)}")
+            subjects[slot] = tensor
+            names.append(tag)
+            binding_parts.append(f"image {slot + 1} is {tag}")
+            slot += 1
 
-        references = torch.cat(tensors, dim=0) if tensors else _blank_tensor(ref_size, pad_rgb)
+        background = None
+        if bg_hits:
+            background = _load(bg_hits[0][2], ref_width, ref_height, resize_mode, pad_rgb)
+            if background is not None:
+                binding_parts.append(f"image {len(names) + 1} is {bg_hits[0][1]}")
+
         binding = ". ".join(binding_parts)
         if binding:
             binding += "."
 
-        if missing:
-            print(f"[CharacterRouterNorfmare] WARNING missing reference(s): {missing}")
-        if dropped:
-            print(f"[CharacterRouterNorfmare] capped at {max_characters}; dropped: {dropped}")
-        print(f"[CharacterRouterNorfmare] using {len(names)}: {names}")
+        bg_name = bg_hits[0][1] if (bg_hits and background is not None) else "none"
+        print(f"[CharacterRouterNorfmare] characters {len(names)}: {names} | background: {bg_name} | ref {ref_width}x{ref_height} {resize_mode}")
 
-        return (references, binding, ", ".join(names), len(names))
+        return (subjects[0], subjects[1], subjects[2], subjects[3], background,
+                binding, ", ".join(names), len(names))
 
 
 NODE_CLASS_MAPPINGS = {"CharacterRouterNorfmare": CharacterRouterNorfmare}

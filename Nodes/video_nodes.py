@@ -594,6 +594,7 @@ class ShortsPromptNorfmare:
     RETURN_NAMES = ("shorts_prompt",)
     FUNCTION = "build"
     CATEGORY = CATEGORY
+    OUTPUT_NODE = True
 
     def build(self, transcript_json, min_seconds, max_seconds):
         try:
@@ -603,6 +604,24 @@ class ShortsPromptNorfmare:
         return {"ui": {"text": [prompt]}, "result": (prompt,)}
 
 
+def _sb_as_int(v, default):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sb_as_float(v, default):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sb_as_choice(v, allowed, default):
+    return v if v in allowed else default
+
+
 class ShortsBuildNorfmare:
     """Snap the chatbot's SHORT picks to clean boundaries and write captions."""
 
@@ -610,6 +629,21 @@ class ShortsBuildNorfmare:
     CAPTION_MODES = ["segment", "word"]
     CUT_MODES = ["full_reencode", "keyframe_snap"]
     ENCODERS = ["libx264", "h264_nvenc"]
+
+    # Resolution the .ass is authored in. MUST match the frame you apply the
+    # caption to in DaVinci (reframe first, then attach the caption).
+    CAPTION_RES = [
+        "9:16 vertical (1080x1920)",
+        "1:1 square (1080x1080)",
+        "4:5 portrait (1080x1350)",
+        "16:9 landscape (1920x1080)",
+    ]
+    CAPTION_RES_MAP = {
+        "9:16 vertical (1080x1920)": (1080, 1920),
+        "1:1 square (1080x1080)": (1080, 1080),
+        "4:5 portrait (1080x1350)": (1080, 1350),
+        "16:9 landscape (1920x1080)": (1920, 1080),
+    }
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -622,8 +656,6 @@ class ShortsBuildNorfmare:
                 "min_seconds": ("FLOAT", {"default": 15.0, "min": 3.0, "max": 600.0, "step": 1.0}),
                 "max_seconds": ("FLOAT", {"default": 180.0, "min": 5.0, "max": 600.0, "step": 1.0}),
                 "render_clips": ("BOOLEAN", {"default": True}),
-                "cut_mode": (cls.CUT_MODES, {"default": "full_reencode"}),
-                "encoder": (cls.ENCODERS, {"default": "libx264"}),
                 "crf": ("INT", {"default": 18, "min": 0, "max": 51, "step": 1}),
                 "caption_mode": (cls.CAPTION_MODES, {"default": "segment"}),
                 "font_name": ("STRING", {"default": "Arial"}),
@@ -633,6 +665,18 @@ class ShortsBuildNorfmare:
                 "outline_width": ("FLOAT", {"default": 4.0, "min": 0.0, "max": 20.0, "step": 0.5}),
                 "position": (cls.POSITIONS, {"default": "bottom"}),
                 "margin_v": ("INT", {"default": 220, "min": 0, "max": 1800, "step": 10}),
+                # cut_mode / encoder are intentionally LAST: they were added after
+                # the styling widgets, so appending them keeps older saved graphs
+                # (which predate them) aligned instead of shifting every value.
+                "cut_mode": (cls.CUT_MODES, {"default": "full_reencode"}),
+                "encoder": (cls.ENCODERS, {"default": "libx264"}),
+                # write_captions appended last for the same reason: keeps older
+                # saved graphs aligned instead of shifting every value.
+                "write_captions": ("BOOLEAN", {"default": True}),
+                # caption_res sets the .ass canvas; margin_h_pct is the side safe-area
+                # (percent of width on EACH side) so text wraps before the edge.
+                "caption_res": (cls.CAPTION_RES, {"default": "9:16 vertical (1080x1920)"}),
+                "margin_h_pct": ("FLOAT", {"default": 8.0, "min": 0.0, "max": 40.0, "step": 0.5}),
             }
         }
 
@@ -645,7 +689,44 @@ class ShortsBuildNorfmare:
     def build(self, shorts_markup, source: MediaSource, transcript_json, output_dir,
               min_seconds, max_seconds, render_clips, cut_mode, encoder, crf,
               caption_mode, font_name, font_size, primary_color, outline_color,
-              outline_width, position, margin_v):
+              outline_width, position, margin_v, write_captions=True,
+              caption_res="9:16 vertical (1080x1920)", margin_h_pct=8.0):
+        # Guard against widget/value desync (e.g. a stale saved graph mapping a
+        # string into an INT slot). Coerce to safe types; fall back to defaults
+        # and note it rather than crashing on int("Arial") and friends.
+        _fixed = []
+        _crf = _sb_as_int(crf, 18)
+        if _crf != crf: _fixed.append("crf")
+        crf = _crf
+        _fs = _sb_as_int(font_size, 96)
+        if _fs != font_size: _fixed.append("font_size")
+        font_size = _fs
+        _mv = _sb_as_int(margin_v, 220)
+        if _mv != margin_v: _fixed.append("margin_v")
+        margin_v = _mv
+        min_seconds = _sb_as_float(min_seconds, 15.0)
+        max_seconds = _sb_as_float(max_seconds, 180.0)
+        outline_width = _sb_as_float(outline_width, 4.0)
+        cut_mode = _sb_as_choice(cut_mode, self.CUT_MODES, "full_reencode")
+        encoder = _sb_as_choice(encoder, self.ENCODERS, "libx264")
+        caption_mode = _sb_as_choice(caption_mode, self.CAPTION_MODES, "segment")
+        position = _sb_as_choice(position, self.POSITIONS, "bottom")
+        font_name = str(font_name) if str(font_name).strip() else "Arial"
+        write_captions = bool(write_captions)
+        caption_res = _sb_as_choice(caption_res, self.CAPTION_RES, "9:16 vertical (1080x1920)")
+        margin_h_pct = _sb_as_float(margin_h_pct, 8.0)
+        res_x, res_y = self.CAPTION_RES_MAP.get(caption_res, (1080, 1920))
+        # percent-per-side -> pixels in the .ass canvas; clamp so L+R can't eat
+        # the whole width (leave at least 10% for text).
+        margin_h_pct = max(0.0, min(margin_h_pct, 45.0))
+        margin_h = int(round(res_x * margin_h_pct / 100.0))
+        if _fixed:
+            log.warning(
+                "[ShortsBuild] widget values looked out of place (%s) and were "
+                "reset to defaults. Recreate the node (right-click > Fix node "
+                "(recreate)) and re-save the workflow to clear this for good.",
+                ", ".join(_fixed),
+            )
         try:
             segments = json.loads(transcript_json or "[]")
         except json.JSONDecodeError as e:
@@ -657,12 +738,14 @@ class ShortsBuildNorfmare:
             "font_name": font_name, "font_size": font_size,
             "primary_color": primary_color, "outline_color": outline_color,
             "outline_width": outline_width, "position": position, "margin_v": margin_v,
+            "play_res_x": res_x, "play_res_y": res_y, "margin_h": margin_h,
         }
         out_dir = Path(output_dir.strip() or "shorts_out")
         try:
             summary, _records = plan_and_write_shorts(
                 shorts_markup, segments, source.duration_s, out_dir, style,
                 min_s=min_seconds, max_s=max_seconds, caption_mode=caption_mode,
+                write_captions=write_captions,
                 source_path=source.path, has_video=source.has_video,
                 render_clips=render_clips, cut_mode=cut_mode, encoder=encoder, crf=crf,
             )

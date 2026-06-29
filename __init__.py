@@ -1,101 +1,67 @@
-"""Norfmare Nodes for ComfyUI."""
+"""Norfmare Nodes for ComfyUI.
+
+Auto-discovery loader: imports every module in the Nodes/ folder and merges
+its node mappings, so dropping a new .py file in Nodes/ is all it takes to
+register new nodes — no edits to this file required.
+
+Supports two mapping-name conventions used across the pack:
+  * standard:  NODE_CLASS_MAPPINGS / NODE_DISPLAY_NAME_MAPPINGS
+  * humming:   NORFMARE_HUMMING_NODE_CLASS_MAPPINGS / ..._DISPLAY_NAME_MAPPINGS
+A module that defines neither (helpers, *_core partners imported by their
+siblings, etc.) is imported harmlessly and contributes nothing.
+"""
+
+import importlib
+import pkgutil
+import traceback
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
 
+# (class-attr, name-attr) pairs to look for on each module, in priority order.
+_MAPPING_ATTRS = [
+    ("NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"),
+    ("NORFMARE_HUMMING_NODE_CLASS_MAPPINGS", "NORFMARE_HUMMING_NODE_DISPLAY_NAME_MAPPINGS"),
+]
 
-def _merge(class_map, name_map):
-    NODE_CLASS_MAPPINGS.update(class_map)
-    NODE_DISPLAY_NAME_MAPPINGS.update(name_map)
+# Files in Nodes/ that should never be imported as node modules.
+_SKIP = {"__init__"}
 
 
-try:
-    from .Nodes import audio_nodes, media_nodes
-    _merge(audio_nodes.NODE_CLASS_MAPPINGS, audio_nodes.NODE_DISPLAY_NAME_MAPPINGS)
-    _merge(media_nodes.NODE_CLASS_MAPPINGS, media_nodes.NODE_DISPLAY_NAME_MAPPINGS)
-except Exception as e:
-    print(f"[norfmare_nodes] audio/media skipped: {e}")
+def _merge_from(module):
+    found = False
+    for class_attr, name_attr in _MAPPING_ATTRS:
+        class_map = getattr(module, class_attr, None)
+        if isinstance(class_map, dict) and class_map:
+            NODE_CLASS_MAPPINGS.update(class_map)
+            name_map = getattr(module, name_attr, None)
+            if isinstance(name_map, dict):
+                NODE_DISPLAY_NAME_MAPPINGS.update(name_map)
+            found = True
+    return found
 
-try:
-    from .Nodes.norfmare_humming_nodes import (
-        NORFMARE_HUMMING_NODE_CLASS_MAPPINGS as _hum_classes,
-        NORFMARE_HUMMING_NODE_DISPLAY_NAME_MAPPINGS as _hum_names,
-    )
-    _merge(_hum_classes, _hum_names)
-except Exception as e:
-    print(f"[norfmare_nodes] humming skipped: {e}")
 
-try:
-    from .Nodes.beat_sync_speech import (
-        NODE_CLASS_MAPPINGS as _bss_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _bss_names,
-    )
-    _merge(_bss_classes, _bss_names)
-except Exception as e:
-    print(f"[norfmare_nodes] beat_sync_speech skipped: {e}")
+def _load_all():
+    from . import Nodes  # the (empty) Nodes package
+    loaded, registered = [], []
+    for mod_info in pkgutil.iter_modules(Nodes.__path__):
+        name = mod_info.name
+        if name in _SKIP or name.startswith("_"):
+            continue
+        try:
+            module = importlib.import_module(f".Nodes.{name}", __package__)
+        except Exception as e:
+            print(f"[norfmare_nodes] '{name}' skipped: {e}")
+            traceback.print_exc()
+            continue
+        loaded.append(name)
+        if _merge_from(module):
+            registered.append(name)
+    print(f"[norfmare_nodes] imported {len(loaded)} module(s); "
+          f"{len(registered)} registered nodes; {len(NODE_CLASS_MAPPINGS)} node(s) total.")
 
-try:
-    from .Nodes.video_nodes import (
-        NODE_CLASS_MAPPINGS as _video_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _video_names,
-    )
-    _merge(_video_classes, _video_names)
-except Exception as e:
-    print(f"[norfmare_nodes] video skipped: {e}")
 
-try:
-    from .Nodes.character_router import (
-        NODE_CLASS_MAPPINGS as _cr_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _cr_names,
-    )
-    _merge(_cr_classes, _cr_names)
-except Exception as e:
-    print(f"[norfmare_nodes] character_router skipped: {e}")
-
-try:
-    from .Nodes.aroll_nodes import (
-        NODE_CLASS_MAPPINGS as _aroll_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _aroll_names,
-    )
-    _merge(_aroll_classes, _aroll_names)
-except Exception as e:
-    print(f"[norfmare_nodes] aroll skipped: {e}")
-
-try:
-    from .Nodes.stage_gate import (
-        NODE_CLASS_MAPPINGS as _sg_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _sg_names,
-    )
-    _merge(_sg_classes, _sg_names)
-except Exception as e:
-    print(f"[norfmare_nodes] stage_gate skipped: {e}")
-
-try:
-    from .Nodes.vlm_judge import (
-        NODE_CLASS_MAPPINGS as _vj_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _vj_names,
-    )
-    _merge(_vj_classes, _vj_names)
-except Exception as e:
-    print(f"[norfmare_nodes] vlm_judge skipped: {e}")
-
-try:
-    from .Nodes.candidate_select import (
-        NODE_CLASS_MAPPINGS as _cs_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _cs_names,
-    )
-    _merge(_cs_classes, _cs_names)
-except Exception as e:
-    print(f"[norfmare_nodes] candidate_select skipped: {e}")
-
-try:
-    from .Nodes.voice_router import (
-        NODE_CLASS_MAPPINGS as _vr_classes,
-        NODE_DISPLAY_NAME_MAPPINGS as _vr_names,
-    )
-    _merge(_vr_classes, _vr_names)
-except Exception as e:
-    print(f"[norfmare_nodes] voice_router skipped: {e}")
+_load_all()
 
 WEB_DIRECTORY = "./web/js"
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

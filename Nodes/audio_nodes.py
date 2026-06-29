@@ -58,21 +58,42 @@ class FolderAudioLoader:
 # Assuming _clean_path, _load_audio_file, _save_audio_file are defined elsewhere
 # I will assume they exist and are valid.
 
+def _snap_ltx_frame_count(frame_count, prefix):
+    requested = max(1, int(frame_count))
+    n = max(0, int(round((requested - 1) / 8.0)))
+    valid_frames = 8 * n + 1
+    if valid_frames != requested:
+        print(f"[{prefix}] WARNING: ltx_frame_count {requested} is not 8n+1. "
+              f"Snapped to {valid_frames}. Use that same frame count in EmptyLTXVLatentVideo.")
+    return valid_frames
+
+def _ltx_effective_frames(frame_count, overlap_frames):
+    overlap = max(0, int(overlap_frames))
+    return max(1, int(frame_count) - overlap), overlap
+
+def _ltx_boundary_sample(boundary_index, effective_frames, fps, sample_rate):
+    # Compute every boundary from zero so fractional samples cannot drift clip by clip.
+    numerator = int(boundary_index) * int(effective_frames) * int(sample_rate)
+    denominator = int(fps)
+    return int((2 * numerator + denominator) // (2 * denominator))
+
 class AudioSplitter:
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "output_folder": ("STRING", {"default": "", "multiline": False, "placeholder": "C:/path/to/output/folder (will be created)"}),
-                "chunk_seconds": ("FLOAT", {"default": 10.0, "min": 0.1, "max": 3600.0, "step": 0.1, "tooltip": "Maximum clip length. With LTX alignment on, this is snapped down to the nearest valid frame count."}),
+                "chunk_seconds": ("FLOAT", {"default": 10.0, "min": 0.1, "max": 3600.0, "step": 0.1, "tooltip": "Clip length in seconds. ONLY used when ltx_align is OFF (transcription / editing passes). When ltx_align is ON this is ignored and ltx_frame_count drives the length instead."}),
                 "filename_prefix": ("STRING", {"default": "clip", "multiline": False}),
                 "output_format": (["wav", "flac"], {"default": "wav"}),
                 "drop_last_if_shorter_than": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1}),
-                "ltx_align_enabled": ("BOOLEAN", {"default": True, "tooltip": "Snap chunk length to a valid LTX frame count (8n+1), so audio matches video exactly. 10s @ 25fps becomes 9.96s = 249 frames."}),
-                "ltx_fps": ("INT", {"default": 25, "min": 1, "max": 120, "tooltip": "Your LTX render fps. LTX 2.3 = 25."}),
+                "ltx_align_enabled": ("BOOLEAN", {"default": True, "tooltip": "ON: cut from ltx_frame_count / ltx_fps timing and ignore chunk_seconds. Leave ltx_overlap_frames at 0 when full rendered clips are placed end-to-end in an editor."}),
+                "ltx_fps": ("INT", {"default": 24, "min": 1, "max": 120, "tooltip": "MUST equal the fps you set in EmptyLTXVLatentVideo / LTXV Empty Latent Audio. LTX-2 has no fixed fps — 24/25/30 are all valid, whatever you pick in the latent node. If this and the latent node disagree, the lips drift fast. Rendering 489 frames at 24fps? Set this to 24."}),
                 "silence_cut_enabled": ("BOOLEAN", {"default": False, "tooltip": "Cut at the closest silence before the chunk_seconds limit. Clips never exceed chunk_seconds. NOTE: when on, silence-snapped clips will be SHORTER than the LTX-aligned target, so they won't match LTX frame counts. Use silence cutting for transcription/editing passes, not for the LTX pipeline."}),
                 "silence_search_window_sec": ("FLOAT", {"default": 1.5, "min": 0.05, "max": 30.0, "step": 0.05, "tooltip": "How far BACK from the chunk_seconds limit to look for silence. Larger = more variable clip lengths but better silence matches."}),
                 "silence_threshold_db": ("FLOAT", {"default": -35.0, "min": -60.0, "max": -6.0, "step": 0.5, "tooltip": "Silence threshold in dB below peak. -35 to -40 for speech, -45 for music with quiet breaks. Less negative = looser (more silences flagged); more negative = stricter."}),
+                "ltx_frame_count": ("INT", {"default": 489, "min": 1, "max": 100000, "tooltip": "THE source of truth when ltx_align is on. Type the EXACT frame count you put in EmptyLTXVLatentVideo (must be 8n+1, e.g. 121, 249, 489). This same number comes out the ltx_frame_count OUTPUT. Wire that output into EmptyLTXVLatentVideo so the video length is driven by one number. Non-8n+1 values are snapped to the nearest valid count and reported."}),
+                "ltx_overlap_frames": ("INT", {"default": 0, "min": 0, "max": 64, "tooltip": "Frames intentionally removed or overlapped when assembling clips. Use 0 when every 489-frame clip is placed end-to-end in Resolve. Only use 1 if you also remove or overlap one video frame at every join."}),
             },
             "optional": {
                 "audio": ("AUDIO",),
@@ -88,7 +109,7 @@ class AudioSplitter:
     def split_audio(self, output_folder, chunk_seconds, filename_prefix, output_format,
                     drop_last_if_shorter_than, ltx_align_enabled, ltx_fps,
                     silence_cut_enabled, silence_search_window_sec,
-                    silence_threshold_db, audio=None):
+                    silence_threshold_db, ltx_frame_count=489, ltx_overlap_frames=0, audio=None):
         output_folder = _clean_path(output_folder)
         if not output_folder:
             raise ValueError("output_folder is empty")
@@ -107,18 +128,26 @@ class AudioSplitter:
         if chunk_samples <= 0:
             raise ValueError("chunk_seconds must be greater than zero")
 
-        # --- LTX frame alignment: snap chunk length to a valid frame count ---
-        # LTX needs frames = 8n + 1. We round DOWN so a 10s target becomes 9.96s
-        # (249 frames @ 25fps), never longer than requested.
-        ltx_frame_count = 0
+        # --- LTX frame alignment ---
+        # LTX renders 8n+1 frames. A full 489-frame file placed end-to-end in an editor
+        # advances by all 489 frames. overlap_frames is only for workflows that also
+        # remove or overlap video frames at each join. Boundaries are computed from the
+        # absolute clip index so sample rounding cannot accumulate into visible drift.
+        ltx_frame_count = int(ltx_frame_count)
+        ltx_effective_frames = None
+        ltx_target_duration = None
         if ltx_align_enabled:
-            requested_frames = chunk_seconds * ltx_fps
-            n = max(0, int((requested_frames - 1) // 8))
-            ltx_frame_count = 8 * n + 1
-            target_duration = ltx_frame_count / ltx_fps
-            chunk_samples = int(round(target_duration * sample_rate))
-            print(f"[AudioSplitter] LTX alignment: {chunk_seconds}s @ {ltx_fps}fps "
-                  f"-> {ltx_frame_count} frames = {target_duration:.4f}s ({chunk_samples} samples)")
+            if ltx_fps <= 0:
+                raise ValueError("ltx_fps must be greater than zero")
+            ltx_frame_count = _snap_ltx_frame_count(ltx_frame_count, "AudioSplitter")
+            ltx_effective_frames, ltx_overlap_frames = _ltx_effective_frames(ltx_frame_count, ltx_overlap_frames)
+            ltx_target_duration = ltx_effective_frames / ltx_fps
+            chunk_samples = max(1, int(round(ltx_target_duration * sample_rate)))
+            print(f"[AudioSplitter] LTX alignment: render {ltx_frame_count} frames @ {ltx_fps}fps, "
+                  f"advance {ltx_effective_frames} frame intervals "
+                  f"(overlap {ltx_overlap_frames}) = {ltx_target_duration:.6f}s per clip. "
+                  f"chunk_seconds ({chunk_seconds}) ignored. "
+                  f"Wire the ltx_frame_count output -> EmptyLTXVLatentVideo.")
 
         # --- Build sorted array of silent sample positions ---
         silent_samples = np.array([], dtype=np.int64)
@@ -191,8 +220,15 @@ class AudioSplitter:
                 cuts.append(cut)
                 pos = cut
         else:
-            n = max(1, (total_samples + chunk_samples - 1) // chunk_samples)
-            cuts = [min((i + 1) * chunk_samples, total_samples) for i in range(n)]
+            if ltx_align_enabled:
+                n = max(1, int(math.ceil((total_samples * ltx_fps) / (ltx_effective_frames * sample_rate))))
+                cuts = [
+                    min(_ltx_boundary_sample(i + 1, ltx_effective_frames, ltx_fps, sample_rate), total_samples)
+                    for i in range(n)
+                ]
+            else:
+                n = max(1, (total_samples + chunk_samples - 1) // chunk_samples)
+                cuts = [min((i + 1) * chunk_samples, total_samples) for i in range(n)]
 
         cuts = sorted(set(cuts))
 
@@ -217,13 +253,16 @@ class AudioSplitter:
             _save_audio_file(out_path, chunk, sample_rate)
             saved.append((filename, (end - start) / sample_rate))
 
-        ltx_info = f" | LTX: {ltx_frame_count} frames @ {ltx_fps}fps" if ltx_align_enabled else ""
+        ltx_info = (f" | LTX: render {ltx_frame_count} frames @ {ltx_fps}fps, "
+                    f"advance {ltx_effective_frames} frames"
+                    if ltx_align_enabled else "")
         silence_info = (f" | Silence cutting: ON (window {silence_search_window_sec}s, threshold {silence_threshold_db} dB)"
                         if silence_cut_enabled else " | Silence cutting: OFF")
 
         print(f"[AudioSplitter] Saved {len(saved)} clips to {output_folder}")
         print(f"  Source: AUDIO input ({total_samples/sample_rate:.2f}s @ {sample_rate}Hz)")
-        print(f"  Limit: {chunk_samples/sample_rate:.4f}s{ltx_info}{silence_info}")
+        limit_seconds = ltx_target_duration if ltx_align_enabled and ltx_target_duration is not None else chunk_samples / sample_rate
+        print(f"  Limit: {limit_seconds:.4f}s{ltx_info}{silence_info}")
         for fname, dur in saved:
             print(f"  - {fname}: {dur:.4f}s")
 
@@ -439,6 +478,9 @@ class SurgicalSlicer:
             "refine_window_ms": ("INT", {"default": 100, "min": 0, "max": 300, "tooltip": "Search +-this many ms for the lowest-energy cut point. 0 disables."}),
             "crossfade_ms": ("INT", {"default": 8, "min": 0, "max": 50, "tooltip": "Equal-power crossfade at each splice. 5-10ms is inaudible."}),
             "snap_to_zero_crossing": ("BOOLEAN", {"default": True}),
+            "trim_silence": ("BOOLEAN", {"default": True, "tooltip": "Trim long pauses INSIDE kept speech, using the real audio (room tone), not digital silence. Replaces the separate Silence From Words node."}),
+            "max_silence_s": ("FLOAT", {"default": 0.5, "min": 0.1, "max": 10.0, "step": 0.05, "tooltip": "Pauses longer than this get shortened. 0.4-0.7s tightens pacing without clipping natural beats."}),
+            "keep_silence_ms": ("INT", {"default": 150, "min": 0, "max": 2000, "step": 10, "tooltip": "How much of the real pause to keep when one is shortened. ~120-180ms reads natural."}),
         }, "optional": {
             "load_word_data_from_file": ("STRING", {"default": "", "tooltip": "Optional: path to a *_data.json saved by ExportMarkup. Overrides the word_data input."}),
             "edit_plan": ("LIST", {"tooltip": "Optional: ordered edit plan from ImportMarkup. Includes [GAP:S] silent gaps. Overrides kept_indices when wired."}),
@@ -447,7 +489,7 @@ class SurgicalSlicer:
     RETURN_NAMES = ("edited_audio",)
     FUNCTION = "slice"
     CATEGORY = "Norfmare/audio"
-    def slice(self, audio, word_data, kept_indices, padding_ms, refine_window_ms, crossfade_ms, snap_to_zero_crossing, load_word_data_from_file="", edit_plan=None):
+    def slice(self, audio, word_data, kept_indices, padding_ms, refine_window_ms, crossfade_ms, snap_to_zero_crossing, trim_silence=True, max_silence_s=0.5, keep_silence_ms=150, load_word_data_from_file="", edit_plan=None):
         if load_word_data_from_file and load_word_data_from_file.strip():
             path = _clean_path(load_word_data_from_file)
             try:
@@ -491,22 +533,55 @@ class SurgicalSlicer:
                 else: ops.append({"type": "span", "indices": current_run}); current_run = [idx]
             ops.append({"type": "span", "indices": current_run})
         padding_s = padding_ms / 1000.0; last_word_idx = len(word_data) - 1; segments = []
+        keep_silence_s = max(0.0, keep_silence_ms / 1000.0)
+        silences_trimmed = 0; silence_removed_s = 0.0
+
+        def _snap(sample):
+            return _snap_to_zero_crossing(mono, sample) if snap_to_zero_crossing else sample
+
         for op in ops:
             if op["type"] == "gap":
                 segments.append(np.zeros((num_channels, int(op["seconds"] * sr)), dtype=np.float32)); continue
             span = op["indices"]; first = word_data[span[0]]; last = word_data[span[-1]]
-            start_time = max(0.0, float(first["start"]) - padding_s); end_time = min(total_samples / sr, float(last["end"]) + padding_s)
+            first_start_sample = int(float(first["start"]) * sr)
+            last_end_sample = int(float(last["end"]) * sr)
+            # --- outer START cut: refine only OUTWARD, never into the kept word ---
+            start_time = max(0.0, float(first["start"]) - padding_s)
             if span[0] > 0 and refine_window_ms > 0:
                 s = _find_lowest_energy_sample(mono, sr, start_time, refine_window_ms)
-                if snap_to_zero_crossing: s = _snap_to_zero_crossing(mono, s)
-            else: s = int(start_time * sr)
+                s = _snap(s)
+                s = min(s, first_start_sample)          # clamp: cannot eat the word's onset
+            else:
+                s = int(start_time * sr)
+            # --- outer END cut: refine only OUTWARD, never before the kept word ends ---
+            end_time = min(total_samples / sr, float(last["end"]) + padding_s)
             if span[-1] < last_word_idx and refine_window_ms > 0:
                 e = _find_lowest_energy_sample(mono, sr, end_time, refine_window_ms)
-                if snap_to_zero_crossing: e = _snap_to_zero_crossing(mono, e)
-            else: e = int(end_time * sr)
+                e = _snap(e)
+                e = max(e, last_end_sample)             # clamp: cannot eat the word's tail
+            else:
+                e = int(end_time * sr)
             s = max(0, min(s, total_samples - 1)); e = max(s + 1, min(e, total_samples))
-            seg = multichannel[:, s:e]
+
+            # --- walk internal word gaps; shorten long pauses using REAL audio ---
+            cur_s = s
+            if trim_silence and len(span) > 1:
+                half = keep_silence_s / 2.0
+                for k in range(len(span) - 1):
+                    wi = word_data[span[k]]; wj = word_data[span[k + 1]]
+                    gap = float(wj["start"]) - float(wi["end"])
+                    if gap > max_silence_s:
+                        cut_a = _snap(min(int((float(wi["end"]) + half) * sr), total_samples))
+                        cut_b = _snap(max(int((float(wj["start"]) - half) * sr), 0))
+                        if cut_a > cur_s and cut_b > cut_a:
+                            seg = multichannel[:, cur_s:cut_a]
+                            if seg.shape[1] > 0: segments.append(seg)
+                            silences_trimmed += 1
+                            silence_removed_s += max(0.0, (cut_b - cut_a) / sr)
+                            cur_s = cut_b
+            seg = multichannel[:, cur_s:e]
             if seg.shape[1] > 0: segments.append(seg)
+
         crossfade_samples = int(crossfade_ms / 1000.0 * sr)
         result = _crossfade_concat(segments, crossfade_samples)
         if result is None or result.shape[1] == 0: raise ValueError("Slicer produced empty output.")
@@ -515,7 +590,8 @@ class SurgicalSlicer:
         n_spans = sum(1 for o in ops if o["type"] == "span"); n_gaps = sum(1 for o in ops if o["type"] == "gap")
         gap_total = sum(o["seconds"] for o in ops if o["type"] == "gap")
         gap_msg = f", {n_gaps} gap(s) totaling {gap_total:.1f}s" if n_gaps else ""
-        print(f"[SurgicalSlicer] {original_dur:.2f}s -> {new_dur:.2f}s ({n_spans} spans, {max(0, len(segments) - 1)} splices{gap_msg})")
+        sil_msg = f", trimmed {silences_trimmed} pause(s) (~{silence_removed_s:.1f}s)" if silences_trimmed else ""
+        print(f"[SurgicalSlicer] {original_dur:.2f}s -> {new_dur:.2f}s ({n_spans} spans, {max(0, len(segments) - 1)} splices{gap_msg}{sil_msg})")
         return ({"waveform": result_tensor, "sample_rate": sr},)
 
 class TTSChunkerNorfmare:
@@ -808,7 +884,228 @@ class AudioConcatenateNorfmare:
         report = f"Joined {len(waves)} chunks → {total_seconds:.2f}s @ {sr}Hz, {max_ch}ch, gap {gap_ms}ms"
         return ({"waveform": out, "sample_rate": sr}, report)
 
+class SilenceFromWordsNorfmare:
+    """Auto-removes long pauses by splitting the run at over-threshold gaps.
+    Sits between Import Markup and Surgical Slicer. word_data from Timecoded
+    Transcribe; edit_plan from Import Markup. Output edit_plan -> Surgical Slicer."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "word_data": ("LIST",),
+                "edit_plan": ("LIST",),
+                "threshold_s": ("FLOAT", {"default": 0.6, "min": 0.1, "max": 10.0, "step": 0.05,
+                    "tooltip": "Pauses LONGER than this (between two kept, consecutive words) get cut. 0.5-0.8s tightens pacing without clipping natural beats."}),
+                "keep_ms": ("INT", {"default": 120, "min": 10, "max": 2000, "step": 10,
+                    "tooltip": "Silence left where a pause was removed. ~100-150ms reads natural; lower = tighter."}),
+            }
+        }
+    RETURN_TYPES = ("LIST", "INT")
+    RETURN_NAMES = ("edit_plan", "cuts")
+    FUNCTION = "trim"
+    CATEGORY = "Norfmare/audio"
+    def trim(self, word_data, edit_plan, threshold_s, keep_ms):
+        if not edit_plan:
+            print("[SilenceFromWords] edit_plan is empty, passing through."); return (edit_plan, 0)
+        if not word_data:
+            print("[SilenceFromWords] word_data is empty, passing through."); return (edit_plan, 0)
+        first = word_data[0]
+        if not isinstance(first, dict) or "start" not in first or "end" not in first:
+            raise TypeError("SilenceFromWords.word_data is the wrong type.\nExpected: list of word dicts with 'text','start','end' (the 'word_data' output of Timecoded Transcribe).\nFix: wire Timecoded Transcribe's 'word_data' output here.")
+        keep_s = keep_ms / 1000.0; n = len(word_data)
+        new_plan = []; cuts = 0; removed = 0.0; prev_idx = None
+        for entry in edit_plan:
+            if entry.get("type") == "word":
+                idx = int(entry["index"])
+                if prev_idx is not None and idx == prev_idx + 1 and 0 <= prev_idx < n and 0 <= idx < n:
+                    try: gap = float(word_data[idx]["start"]) - float(word_data[prev_idx]["end"])
+                    except (KeyError, TypeError, ValueError): gap = 0.0
+                    if gap > threshold_s:
+                        new_plan.append({"type": "gap", "seconds": keep_s}); cuts += 1; removed += max(0.0, gap - keep_s)
+                new_plan.append(entry); prev_idx = idx
+            else:
+                new_plan.append(entry); prev_idx = None
+        print(f"[SilenceFromWords] {cuts} pause(s) > {threshold_s:.2f}s cut, ~{removed:.1f}s removed, {keep_ms}ms left in each.")
+        return (new_plan, cuts)
+
+
+class ClipTranscriptMapNorfmare:
+    """Writes ONE timecoded transcript split at the SAME clip boundaries the Audio
+    Splitter uses, so each block lines up 1:1 with a rendered clip and with your
+    per-clip prompts. Leave word_data unwired to
+    transcribe here, or wire Timecoded Transcribe's word_data output in to skip
+    re-transcribing. Use the SAME ltx_frame_count / ltx_fps / ltx_overlap_frames /
+    drop_last_if_shorter_than as the Audio Splitter so the clip count matches the
+    saved wavs exactly."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio": ("AUDIO",),
+                "ltx_frame_count": ("INT", {"default": 489, "min": 1, "max": 100000, "tooltip": "EXACT frames per clip - the same number you set on the Audio Splitter / EmptyLTXVLatentVideo. Must be 8n+1; non-conforming values are snapped and reported."}),
+                "ltx_fps": ("INT", {"default": 24, "min": 1, "max": 120, "tooltip": "Same fps as the Audio Splitter and EmptyLTXVLatentVideo."}),
+                "ltx_overlap_frames": ("INT", {"default": 0, "min": 0, "max": 64, "tooltip": "Same value as Audio Splitter. Use 0 when full clips are placed end-to-end in Resolve."}),
+                "filename": ("STRING", {"default": "clip_transcript_map", "tooltip": "Saved as a single .txt in the ComfyUI output folder."}),
+                "timecode_format": (["mm:ss.mmm", "hh:mm:ss.mmm", "seconds"], {"default": "mm:ss.mmm"}),
+                "drop_last_if_shorter_than": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1, "tooltip": "Mirror the Audio Splitter's setting so the clip count here matches the saved wavs exactly."}),
+                "expected_clips": ("INT", {"default": 0, "min": 0, "max": 100000, "tooltip": "If > 0, warns when the real clip count differs and tells you which frame count would hit your target (e.g. 51 prompts but the audio yields 50 clips)."}),
+                "model_size": (["tiny", "base", "small", "medium", "large-v3"], {"default": "large-v3", "tooltip": "Ignored when word_data is wired in."}),
+                "language": ("STRING", {"default": "en", "tooltip": "ISO 639-1 code (e.g. 'en', 'no'). Blank = autodetect. Ignored when word_data is wired in."}),
+                "device": (["cuda", "cpu"], {"default": "cuda"}),
+                "compute_type": (["int8", "int8_float16", "float16", "float32"], {"default": "int8_float16"}),
+                "vad_filter": ("BOOLEAN", {"default": True, "tooltip": "Skip silences during transcription. Ignored when word_data is wired in."}),
+            },
+            "optional": {
+                "word_data": ("LIST", {"tooltip": "Optional: wire Timecoded Transcribe's word_data output here to reuse an existing transcription instead of running Whisper again."}),
+            },
+        }
+    RETURN_TYPES = ("STRING", "STRING", "INT")
+    RETURN_NAMES = ("transcript_map", "saved_file_path", "clip_count")
+    FUNCTION = "build_map"
+    CATEGORY = "Norfmare/audio"
+    OUTPUT_NODE = True
+
+    @staticmethod
+    def _fmt(t, mode):
+        if mode == "seconds":
+            return f"{t:8.3f}s"
+        s = int(t)
+        ms = int(round((t - s) * 1000))
+        if ms == 1000:
+            s += 1
+            ms = 0
+        if mode == "hh:mm:ss.mmm":
+            return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}.{ms:03d}"
+        return f"{s // 60:02d}:{s % 60:02d}.{ms:03d}"
+
+    def build_map(self, audio, ltx_frame_count, ltx_fps, ltx_overlap_frames, filename, timecode_format,
+                  drop_last_if_shorter_than, expected_clips, model_size, language,
+                  device, compute_type, vad_filter, word_data=None):
+        if ltx_fps <= 0:
+            raise ValueError("ltx_fps must be greater than zero")
+        if audio is None:
+            raise ValueError("No AUDIO input wired.")
+
+        # Source length + rate, so clip windows are computed the SAME way the splitter does.
+        wf = audio["waveform"]
+        sr = int(audio["sample_rate"])
+        if wf.dim() == 3:
+            wf = wf[0]
+        total_samples = int(wf.shape[-1])
+        total_duration = total_samples / sr if sr > 0 else 0.0
+
+        # Clip boundaries identical to AudioSplitter.
+        frames = _snap_ltx_frame_count(ltx_frame_count, "ClipTranscriptMap")
+        effective_frames, ltx_overlap_frames = _ltx_effective_frames(frames, ltx_overlap_frames)
+        if effective_frames <= 0:
+            raise ValueError("Computed clip length is zero - check ltx_frame_count / ltx_fps.")
+        clip_seconds = effective_frames / ltx_fps
+        num_clips = max(1, int(math.ceil((total_samples * ltx_fps) / (effective_frames * sr))))
+        bounds = []
+        start_sample = 0
+        for i in range(num_clips):
+            end_sample = min(_ltx_boundary_sample(i + 1, effective_frames, ltx_fps, sr), total_samples)
+            bounds.append((start_sample, end_sample))
+            start_sample = end_sample
+
+        # Mirror the splitter's drop_last_if_shorter_than so the count matches the saved wavs.
+        drop_samples = int(round(drop_last_if_shorter_than * sr))
+        if drop_samples > 0 and bounds:
+            last_start, last_end = bounds[-1]
+            if (last_end - last_start) < drop_samples:
+                bounds = bounds[:-1]
+                num_clips = len(bounds)
+                print(f"[ClipTranscriptMap] Last clip dropped (< {drop_last_if_shorter_than:.2f}s), matching the splitter.")
+        if num_clips == 0:
+            print("[ClipTranscriptMap] WARNING: no clips after drop_last. Nothing to write.")
+            return ("", "", 0)
+
+        # Reuse wired word_data if valid, otherwise transcribe here with the shared helpers.
+        words = None
+        if word_data and isinstance(word_data, list) and len(word_data) > 0 \
+                and isinstance(word_data[0], dict) and "start" in word_data[0]:
+            words = word_data
+            print(f"[ClipTranscriptMap] Using wired word_data ({len(words)} words), skipping transcription.")
+        else:
+            print("[ClipTranscriptMap] No word_data wired - transcribing here.")
+            audio_array = _audio_to_mono_16k_numpy(audio)
+            if device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            model = _get_whisper_model(model_size, device, compute_type)
+            lang = language.strip() if language and language.strip() else None
+            segments, _info = model.transcribe(
+                audio_array, language=lang, word_timestamps=True, vad_filter=vad_filter,
+                vad_parameters={"min_silence_duration_ms": 300} if vad_filter else None, beam_size=5)
+            words = []
+            for seg in segments:
+                if seg.words:
+                    for w in seg.words:
+                        if w.start is None or w.end is None:
+                            continue
+                        words.append({"text": w.word, "start": float(w.start), "end": float(w.end)})
+            print(f"[ClipTranscriptMap] Transcribed {len(words)} words.")
+
+        # Bucket each word into its clip window by start time (sample-accurate, matches the cuts).
+        buckets = [[] for _ in range(num_clips)]
+        boundary_ends = np.array([end for _start, end in bounds], dtype=np.int64)
+        for w in words:
+            try:
+                start = float(w["start"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            idx = int(np.searchsorted(boundary_ends, int(start * sr), side="right"))
+            if idx < 0:
+                idx = 0
+            elif idx >= num_clips:
+                idx = num_clips - 1
+            buckets[idx].append(str(w.get("text", "")))
+
+        # Build the single labeled file.
+        pad = max(2, len(str(num_clips)))
+        out_lines = [
+            f"# Clip transcript map",
+            f"# {num_clips} clips | render {frames} frames @ {ltx_fps}fps, "
+            f"advance {effective_frames} frames (overlap {ltx_overlap_frames}) = {clip_seconds:.6f}s each "
+            f"| source {total_duration:.2f}s @ {sr}Hz",
+            "",
+        ]
+        for i, (s0, s1) in enumerate(bounds):
+            t0, t1 = s0 / sr, s1 / sr
+            text = "".join(buckets[i]).strip() or "(silence / no speech)"
+            num = str(i + 1).zfill(pad)
+            out_lines.append(
+                f"=== Clip {num} | {self._fmt(t0, timecode_format)} -> {self._fmt(t1, timecode_format)} "
+                f"| {(t1 - t0):.3f}s ===")
+            out_lines.append(text)
+            out_lines.append("")
+        transcript_map = "\n".join(out_lines).rstrip() + "\n"
+
+        # Write one .txt to the ComfyUI output folder.
+        safe = re.sub(r'[^\w\-_.]', '_', filename) or "clip_transcript_map"
+        if not safe.endswith(".txt"):
+            safe += ".txt"
+        out_dir = _get_output_dir()
+        path = os.path.join(out_dir, safe)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(transcript_map)
+        print(f"[ClipTranscriptMap] {num_clips} clips -> {path}")
+
+        # Help reconcile the prompt/clip count mismatch.
+        if expected_clips and expected_clips > 0 and expected_clips != num_clips and total_duration > 0:
+            target_seconds = total_duration / expected_clips
+            target_advance_frames = round(target_seconds * ltx_fps)
+            target_render_frames = target_advance_frames + ltx_overlap_frames
+            snap = 8 * max(0, round((target_render_frames - 1) / 8.0)) + 1
+            print(f"[ClipTranscriptMap] NOTE: you expected {expected_clips} clips but the audio yields {num_clips} "
+                  f"at {clip_seconds:.3f}s/clip. To get ~{expected_clips} clips, aim for ~{target_seconds:.3f}s/clip "
+                  f"= ~{target_advance_frames} advance frames (+ overlap {ltx_overlap_frames}) "
+                  f"-> snap render frames to 8n+1 = {snap} (set this on BOTH this node and the Audio Splitter).")
+
+        return (transcript_map, path, num_clips)
+
 NODE_CLASS_MAPPINGS = {
+    "ClipTranscriptMapNorfmare": ClipTranscriptMapNorfmare,
+    "SilenceFromWordsNorfmare": SilenceFromWordsNorfmare,
     "FolderAudioLoader": FolderAudioLoader, "AudioSplitter": AudioSplitter, "TimecodedTranscribe": TimecodedTranscribe,
     "PickChunk": PickChunk, "FormatChunks": FormatChunks, "ExportMarkup": ExportMarkup, "EditableMarkup": EditableMarkup,
     "ImportMarkup": ImportMarkup, "SurgicalSlicer": SurgicalSlicer, "TTSChunkerNorfmare": TTSChunkerNorfmare,
@@ -816,6 +1113,8 @@ NODE_CLASS_MAPPINGS = {
     "TTSChunkProgressNorfmare": TTSChunkProgressNorfmare, "AudioConcatenateNorfmare": AudioConcatenateNorfmare,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "ClipTranscriptMapNorfmare": "Clip Transcript Map (Norfmare)",
+    "SilenceFromWordsNorfmare": "Silence From Words (Norfmare)",
     "FolderAudioLoader": "Folder Audio Loader (Norfmare)", "AudioSplitter": "Audio Splitter (Norfmare)",
     "TimecodedTranscribe": "Timecoded Transcribe (Norfmare)", "PickChunk": "Pick Chunk (Norfmare)",
     "FormatChunks": "Format Chunks (Norfmare)", "ExportMarkup": "Export Markup (Norfmare)",

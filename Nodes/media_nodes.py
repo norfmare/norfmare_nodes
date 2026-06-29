@@ -82,8 +82,8 @@ class PromptRelayCycler:
             "reset_counter": ("BOOLEAN", {"default": False, "tooltip": "Flip OFF -> ON to restart at scenario #1 on the next run. Fires once per transition."}),
             "epsilon": ("FLOAT", {"default": 1e-3, "min": 1e-6, "max": 0.99, "step": 1e-4, "tooltip": "Penalty decay parameter."}),
         }}
-    RETURN_TYPES = ("MODEL", "CONDITIONING", "INT")
-    RETURN_NAMES = ("model", "positive", "total_frames")
+    RETURN_TYPES = ("MODEL", "CONDITIONING", "INT", "STRING")
+    RETURN_NAMES = ("model", "positive", "total_frames", "active_scenario")
     FUNCTION = "cycle"
     CATEGORY = "Norfmare/text"
     @classmethod
@@ -110,7 +110,7 @@ class PromptRelayCycler:
         if reset_fired: status = f"[RESET FIRED] {status}"
         print(f"[PromptRelayCycler] {status}")
         patched_model, conditioning = _kijai_encode_relay(model, clip, latent, global_prompt, local_prompts_str, segment_lengths_str, epsilon)
-        return (patched_model, conditioning, total_frames)
+        return (patched_model, conditioning, total_frames, global_prompt)
 
 class NumberedImageSaverNorfmare:
     @classmethod

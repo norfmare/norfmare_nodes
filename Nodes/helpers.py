@@ -492,7 +492,12 @@ def _encode_video_via_ffmpeg(frames_uint8, fps, out_path, fmt, codec, crf, pix_f
         if pix_fmt == "yuv420p" and (H % 2 or W % 2):
             vfilters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
         if audio_path:
-            audio_args = ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+            video_duration = B / float(fps)
+            audio_args = [
+                "-af", f"apad=whole_dur={video_duration:.9f}",
+                "-c:a", "aac", "-b:a", "192k",
+                "-shortest",
+            ]
     if vfilters:
         out_codec_args = ["-vf", ",".join(vfilters)] + out_codec_args
     cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "pipe:0"]
@@ -514,5 +519,50 @@ def _encode_video_via_ffmpeg(frames_uint8, fps, out_path, fmt, codec, crf, pix_f
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}):\n{err.decode(errors='ignore')}")
     return elapsed
+
+# ---------------------------------------------------------------------------
+# Prompt Relay bridge (kijai/ComfyUI-PromptRelay)
+# Cycling stays in PromptRelayCycler; this hands the actual temporal encode and
+# model patch to kijai's installed node instead of reimplementing the attention
+# math. Pulled from ComfyUI's live node registry so we don't fight custom-node
+# import paths or load order.
+# ---------------------------------------------------------------------------
+def _get_prompt_relay_encode_cls():
+    import nodes as _comfy_nodes
+    cls = getattr(_comfy_nodes, "NODE_CLASS_MAPPINGS", {}).get("PromptRelayEncode")
+    if cls is None:
+        raise RuntimeError(
+            "PromptRelayEncode not found in ComfyUI's node registry. Install "
+            "kijai/ComfyUI-PromptRelay (custom_nodes/ComfyUI-PromptRelay) and restart ComfyUI."
+        )
+    return cls
+
+def _unwrap_node_output(out):
+    # ComfyUI v3 io.NodeOutput stores positional outputs in .args; also handle plain tuples.
+    if isinstance(out, (tuple, list)):
+        return tuple(out)
+    for attr in ("args", "result", "results", "values"):
+        v = getattr(out, attr, None)
+        if isinstance(v, (tuple, list)):
+            return tuple(v)
+    try:
+        return tuple(out)
+    except TypeError:
+        raise RuntimeError(f"Unexpected PromptRelayEncode return type: {type(out)!r}")
+
+def _kijai_encode_relay(model, clip, latent, global_prompt, local_prompts, segment_lengths, epsilon):
+    """Bridge to kijai PromptRelayEncode.execute -> (patched_model, positive_conditioning)."""
+    cls = _get_prompt_relay_encode_cls()
+    out = cls.execute(model, clip, latent, global_prompt, local_prompts, segment_lengths, float(epsilon))
+    vals = _unwrap_node_output(out)
+    if len(vals) < 2:
+        raise RuntimeError(f"PromptRelayEncode returned {len(vals)} output(s); expected (model, conditioning).")
+    return vals[0], vals[1]
+
+# Availability is verified lazily inside the wrapper (call time, after all custom
+# nodes have loaded), so the import-time flag is simply True; the wrapper raises a
+# clear error if kijai's node is absent.
+_PROMPT_RELAY_AVAILABLE = True
+_PROMPT_RELAY_IMPORT_ERROR = None
 
 __all__ = [name for name in dir() if not name.startswith('__')]
