@@ -1,5 +1,16 @@
 from .helpers import *
 
+def _parse_specific_clip_numbers(text):
+    """Parse a loose list like 'Clip 62, Clip 64, Clip 73' / 'clip_0062' / '62\n64\n73' into [62, 64, 73].
+    Splits on commas, semicolons and newlines; takes the trailing integer of each token; tokens without digits are skipped."""
+    numbers = []
+    for token in re.split(r"[,;\n]+", text or ""):
+        token = token.strip()
+        if not token: continue
+        m = re.search(r"(\d+)\s*$", token)
+        if m: numbers.append(int(m.group(1)))
+    return numbers
+
 class FolderImageLoader:
     _counters = {}
     @classmethod
@@ -148,6 +159,7 @@ class NumberedImageSaverNorfmare:
         return {"ui": {"images": ui_previews}, "result": (folder, idx, batch)}
 
 class NumberedVideoSaverNorfmare:
+    _specific_counters = {}
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
@@ -161,18 +173,36 @@ class NumberedVideoSaverNorfmare:
             "pad_width": ("INT", {"default": 4, "min": 1, "max": 10, "step": 1}),
             "start_number": ("INT", {"default": 1, "min": 0, "max": 10 ** 9, "step": 1}),
             "overwrite": ("BOOLEAN", {"default": False, "tooltip": "If ON, start at start_number every run."}),
-            "reset_counter": ("BOOLEAN", {"default": False, "tooltip": "Flip OFF -> ON to force a single start-at-start_number run."}),
-        }, "optional": {"audio": ("AUDIO",)}}
+            "reset_counter": ("BOOLEAN", {"default": False, "tooltip": "Flip OFF -> ON to force a single start-at-start_number run. In specific-numbers mode it restarts the list at entry #1."}),
+        }, "optional": {
+            "audio": ("AUDIO",),
+            "use_specific_numbers": ("BOOLEAN", {"default": False, "tooltip": "If ON, ignore auto-numbering and take clip numbers from the list below, one per queued run, in order. Existing files with those numbers are OVERWRITTEN in place (regeneration mode)."}),
+            "specific_numbers": ("STRING", {"default": "", "multiline": True, "placeholder": "Clip 62, Clip 64, Clip 73", "tooltip": "Comma-, semicolon- or newline-separated. Each entry's trailing number is used ('Clip 62', 'clip_0062' and '62' all mean 62); entries without a number are skipped. Wraps back to the first entry when exhausted. Editing the list restarts it."}),
+        }}
     RETURN_TYPES = ("STRING", "STRING", "INT")
     RETURN_NAMES = ("filepath", "filename", "index")
     FUNCTION = "save"
     CATEGORY = "Norfmare/video"
     OUTPUT_NODE = True
-    def save(self, images, frame_rate, output_folder, filename_prefix, format, codec, crf, pix_fmt, pad_width, start_number, overwrite, reset_counter, audio=None):
+    def save(self, images, frame_rate, output_folder, filename_prefix, format, codec, crf, pix_fmt, pad_width, start_number, overwrite, reset_counter, audio=None, use_specific_numbers=False, specific_numbers=""):
         folder = _resolve_save_folder(output_folder); os.makedirs(folder, exist_ok=True)
         latch_key = ("NumberedVideoSaverNorfmare", folder, filename_prefix, format); reset_fired = _consume_reset(latch_key, reset_counter)
-        idx = _decide_start_index(folder, filename_prefix, format, start_number, overwrite, reset_fired); pad_w = max(int(pad_width), len(str(idx)))
+        specific_tag = ""
+        if use_specific_numbers:
+            numbers = _parse_specific_clip_numbers(specific_numbers)
+            if not numbers: raise ValueError("use_specific_numbers is ON but no clip numbers could be parsed from specific_numbers. Example: 'Clip 62, Clip 64, Clip 73'.")
+            import hashlib
+            counter_key = hashlib.sha256(f"{folder}|{filename_prefix}|{format}|{specific_numbers}".encode("utf-8")).hexdigest()[:16]
+            pos = 0 if (reset_fired or counter_key not in NumberedVideoSaverNorfmare._specific_counters) else NumberedVideoSaverNorfmare._specific_counters[counter_key]
+            if pos >= len(numbers): pos = 0
+            idx = numbers[pos]
+            NumberedVideoSaverNorfmare._specific_counters[counter_key] = (pos + 1) % len(numbers)
+            specific_tag = f" [SPECIFIC {pos + 1}/{len(numbers)}]"
+        else:
+            idx = _decide_start_index(folder, filename_prefix, format, start_number, overwrite, reset_fired)
+        pad_w = max(int(pad_width), len(str(idx)))
         filename = f"{filename_prefix}_{str(idx).zfill(pad_w)}.{format}"; abs_path = os.path.join(folder, filename)
+        if use_specific_numbers and os.path.isfile(abs_path): specific_tag += " [REPLACING EXISTING]"
         if images.dim() == 3: images = images.unsqueeze(0)
         frames = _frames_to_uint8_rgb(images); B, H, W, _ = frames.shape
         if B < 1: raise ValueError("NumberedVideoSaver received an empty frame batch.")
@@ -187,7 +217,8 @@ class NumberedVideoSaverNorfmare:
         try: file_size_mb = os.path.getsize(abs_path) / (1024 * 1024)
         except Exception: file_size_mb = 0.0
         duration_s = B / float(frame_rate) if frame_rate > 0 else 0.0
-        mode_tag = " [OVERWRITE]" if overwrite else (" [RESET FIRED]" if reset_fired else "")
+        if use_specific_numbers: mode_tag = specific_tag + (" [RESET FIRED]" if reset_fired else "")
+        else: mode_tag = " [OVERWRITE]" if overwrite else (" [RESET FIRED]" if reset_fired else "")
         print(f"[NumberedVideoSaver]{mode_tag} {filename}: {W}x{H}, {B} frames @ {frame_rate:g}fps ({duration_s:.2f}s), {file_size_mb:.1f} MB in {encode_time:.1f}s -> {folder}")
         preview = _preview_payload_for_file(abs_path); ui_payload = {}
         if preview:

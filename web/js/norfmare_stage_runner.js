@@ -2,9 +2,12 @@
 // ----------------------------------------------------------------------------
 // Runs your workflow in STAGES from a single click. You put each stage in a
 // group whose title STARTS WITH A NUMBER, e.g. "1 Flux stills", "2 LTX video".
-// Click "Run Stages": it mutes every numbered group except #1 and queues, then
-// when that stage's queue empties it mutes #1, unmutes #2, queues again, and so
-// on through all numbered groups. One click, hands-off, one model at a time.
+// Triggering it mutes every numbered group except #1 and queues, then when
+// that stage's queue empties it mutes #1, unmutes #2, queues again, and so on
+// through all numbered groups. One click, hands-off, one model at a time.
+//
+// CHANGE FROM PREVIOUS VERSION: no more permanent floating button on screen.
+// Trigger it by right-clicking empty canvas -> "Norfmare: Run Stages".
 //
 // WHY A NODE CAN'T DO THIS: ComfyUI reads group/mute state when a run STARTS, so
 // nothing executing mid-run can change what that run does. The sequencing has to
@@ -19,8 +22,9 @@
 //      a muted stage's output into an active stage -- the active stage would lose
 //      its input. Disk hand-off is the whole point of staging.
 //
-// Install: drop this in  norfmare_nodes/web/js/  and restart ComfyUI. The pack's
-// __init__.py already sets WEB_DIRECTORY = "./web/js", so it loads automatically.
+// Install: drop this in  norfmare_nodes/web/js/  (overwrite the old file) and
+// restart ComfyUI. The pack's __init__.py already sets WEB_DIRECTORY = "./web/js",
+// so it loads automatically.
 // ----------------------------------------------------------------------------
 
 import { app } from "../../scripts/app.js";
@@ -144,78 +148,25 @@ app.registerExtension({
   async setup() {
     api.addEventListener("status", onStatus);
 
-    const btn = document.createElement("button");
-    btn.textContent = "▶ Run Stages";
-    btn.title = "Norfmare: run numbered groups in order, auto-muting between stages. Drag to move.";
-    Object.assign(btn.style, {
-      position: "fixed", zIndex: 1000,
-      padding: "9px 13px", background: "#1f6feb", color: "#fff",
-      border: "none", borderRadius: "7px", cursor: "grab",
-      font: "600 13px system-ui, sans-serif", boxShadow: "0 2px 8px rgba(0,0,0,.4)",
-      touchAction: "none", userSelect: "none",
-    });
-    btn.onmouseenter = () => { if (!dragging) btn.style.background = "#388bfd"; };
-    btn.onmouseleave = () => { if (!dragging) btn.style.background = "#1f6feb"; };
-    document.body.appendChild(btn);
-
-    // ---- restore saved position (fallback: bottom-right) ----
-    const POS_KEY = "norfmare.stagerunner.pos";
-    function applyPos(left, top) {
-      const w = btn.offsetWidth || 110, h = btn.offsetHeight || 36;
-      left = Math.max(0, Math.min(left, window.innerWidth - w));
-      top = Math.max(0, Math.min(top, window.innerHeight - h));
-      Object.assign(btn.style, { left: left + "px", top: top + "px", right: "auto", bottom: "auto" });
-    }
-    let saved = null;
-    try { saved = JSON.parse(localStorage.getItem(POS_KEY) || "null"); } catch (e) {}
-    if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
-      applyPos(saved.left, saved.top);
+    // No floating button anymore. Add a right-click canvas menu entry instead,
+    // so the feature is there when you need it and invisible the rest of the time.
+    const canvasProto = app.canvas?.constructor?.prototype;
+    if (canvasProto && typeof canvasProto.getCanvasMenuOptions === "function") {
+      const origGetCanvasMenuOptions = canvasProto.getCanvasMenuOptions;
+      canvasProto.getCanvasMenuOptions = function (...args) {
+        const options = origGetCanvasMenuOptions.apply(this, args);
+        options.push(null, {
+          content: running ? "⏳ Norfmare: Stages running..." : "▶ Norfmare: Run Stages",
+          disabled: running,
+          callback: () => runStages(),
+        });
+        return options;
+      };
+      console.log("[Norfmare StageRunner] loaded. Right-click empty canvas -> \"Run Stages\". Name groups \"1 ...\", \"2 ...\".");
     } else {
-      Object.assign(btn.style, { right: "14px", bottom: "14px" });
+      // Fallback in case ComfyUI's canvas API changes shape: keep it reachable from devtools.
+      window.NorfmareRunStages = runStages;
+      console.warn("[Norfmare StageRunner] couldn't hook the canvas menu; call window.NorfmareRunStages() from the console instead.");
     }
-
-    // ---- drag handling (distinguish a drag from a click) ----
-    let dragging = false, moved = false, startX = 0, startY = 0, baseLeft = 0, baseTop = 0;
-    const DRAG_THRESHOLD = 4; // px before it counts as a drag, not a click
-
-    btn.addEventListener("pointerdown", (e) => {
-      if (e.button !== undefined && e.button !== 0) return;
-      dragging = true; moved = false;
-      const r = btn.getBoundingClientRect();
-      baseLeft = r.left; baseTop = r.top;
-      startX = e.clientX; startY = e.clientY;
-      btn.setPointerCapture?.(e.pointerId);
-      btn.style.cursor = "grabbing";
-      e.preventDefault();
-    });
-    btn.addEventListener("pointermove", (e) => {
-      if (!dragging) return;
-      const dx = e.clientX - startX, dy = e.clientY - startY;
-      if (!moved && Math.hypot(dx, dy) > DRAG_THRESHOLD) moved = true;
-      if (moved) applyPos(baseLeft + dx, baseTop + dy);
-    });
-    function endDrag(e) {
-      if (!dragging) return;
-      dragging = false;
-      btn.releasePointerCapture?.(e.pointerId);
-      btn.style.cursor = "grab";
-      btn.style.background = "#1f6feb";
-      if (moved) {
-        const r = btn.getBoundingClientRect();
-        try { localStorage.setItem(POS_KEY, JSON.stringify({ left: r.left, top: r.top })); } catch (err) {}
-      } else {
-        runStages(); // it was a click, not a drag
-      }
-    }
-    btn.addEventListener("pointerup", endDrag);
-    btn.addEventListener("pointercancel", endDrag);
-
-    // keep it on-screen if the window is resized smaller
-    window.addEventListener("resize", () => {
-      const r = btn.getBoundingClientRect();
-      applyPos(r.left, r.top);
-    });
-
-    console.log("[Norfmare StageRunner] loaded. Name groups \"1 ...\", \"2 ...\" and click Run Stages.");
   },
 });

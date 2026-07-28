@@ -18,6 +18,8 @@ from .video_core import (
     build_markup, build_chatbot_prompt,
     validate_events, split_renderable,
     build_shorts_prompt, plan_and_write_shorts,
+    censor_words_render, resolve_sfx_files, parse_censor_wordlist,
+    DEFAULT_CENSOR_WORDS,
 )
 
 
@@ -397,6 +399,10 @@ class TranscribeVideoNorfmare:
             "optional": {
                 "language": ("STRING", {"default": ""}),
                 "word_timestamps": ("BOOLEAN", {"default": False}),
+                # appended AFTER the original widgets so older saved graphs
+                # keep their value alignment (same convention as ShortsBuild).
+                "vad_filter": ("BOOLEAN", {"default": True}),
+                "condition_on_previous_text": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -413,6 +419,8 @@ class TranscribeVideoNorfmare:
         compute_type: str,
         language: str = "",
         word_timestamps: bool = False,
+        vad_filter: bool = True,
+        condition_on_previous_text: bool = False,
     ):
         if not source.has_audio:
             raise RuntimeError("[TranscribeVideoNorfmare] source has no audio track")
@@ -426,6 +434,8 @@ class TranscribeVideoNorfmare:
                 compute_type=compute_type,
                 language=language or None,
                 word_timestamps=word_timestamps,
+                vad_filter=vad_filter,
+                condition_on_previous_text=condition_on_previous_text,
             )
         except Exception as e:
             raise RuntimeError(f"[TranscribeVideoNorfmare] {e}") from e
@@ -491,6 +501,7 @@ class ChatbotPromptNorfmare:
     RETURN_NAMES = ("chatbot_prompt",)
     FUNCTION = "build"
     CATEGORY = CATEGORY
+    OUTPUT_NODE = True
 
     def build(self, transcript_json):
         try:
@@ -568,6 +579,96 @@ class ChatbotEditNorfmare:
         body = "\n".join(serialize_event(e) for e in renderable)
         out = ("\n".join(header_bits) + "\n" if header_bits else "") + body + "\n"
         return (out,)
+
+
+# ----- censor node -----
+class CensorWordsNorfmare:
+    """Bleep curse words with a sound effect (fart, honk, whatever).
+
+    Scans the word-level transcript for wordlist matches, mutes the original
+    audio during each hit and plays a sound effect over it. Video is stream-
+    copied and nothing is cut, so the duration and every downstream timecode
+    stay exactly as they were — safe to feed into Chatbot Edit / Parse Markup.
+
+    Wire: Load Video -> source, Transcribe (word_timestamps ON) ->
+    transcript_json, then feed 'censored' downstream instead of the raw
+    loader output. Ctrl+B bypasses the node when you don't want censoring.
+
+    sfx_path takes one audio file, or a folder of them — a folder means a
+    random pick per word (sfx_seed rerolls which sound lands where).
+    """
+
+    SFX_FITS = ["natural", "trim_to_word"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "source": ("MEDIA_SOURCE",),
+                "transcript_json": ("STRING", {"forceInput": True}),
+                "wordlist": ("STRING", {"multiline": True, "default": DEFAULT_CENSOR_WORDS}),
+                "sfx_path": ("STRING", {"default": ""}),
+                "sfx_volume": ("FLOAT", {"default": 0.9, "min": 0.0, "max": 4.0, "step": 0.05}),
+                "duck_original": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "pad_ms": ("INT", {"default": 60, "min": 0, "max": 500, "step": 10}),
+                "sfx_fit": (cls.SFX_FITS, {"default": "natural"}),
+                "sfx_seed": ("INT", {"default": 0, "min": 0, "max": 2147483647}),
+            }
+        }
+
+    RETURN_TYPES = ("MEDIA_SOURCE", "STRING")
+    RETURN_NAMES = ("censored", "report")
+    FUNCTION = "censor"
+    CATEGORY = CATEGORY
+    OUTPUT_NODE = True
+
+    def censor(self, source: MediaSource, transcript_json, wordlist, sfx_path,
+               sfx_volume, duck_original, pad_ms, sfx_fit, sfx_seed):
+        if not source.has_audio:
+            raise RuntimeError("[CensorWords] source has no audio track")
+        try:
+            segments = json.loads(transcript_json or "[]")
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"[CensorWords] invalid transcript JSON: {e}") from e
+        if not isinstance(segments, list):
+            raise RuntimeError("[CensorWords] transcript JSON must be a list of segments")
+
+        stems = parse_censor_wordlist(wordlist)
+        if not stems:
+            report = "# censor: wordlist is empty — nothing to do, audio passed through"
+            return {"ui": {"text": [report]}, "result": (source, report)}
+
+        raw = sfx_path.strip()
+        if not raw:
+            raise RuntimeError(
+                "[CensorWords] sfx_path is empty. Point it at a sound file "
+                "(e.g. fart.wav) or a folder of sounds to pick from randomly."
+            )
+        p = Path(raw)
+        if not p.exists():
+            # Drag-dropped / uploaded files land in ComfyUI's input directory.
+            try:
+                import folder_paths  # type: ignore
+
+                candidate = Path(folder_paths.get_input_directory()) / raw
+                if candidate.exists():
+                    p = candidate
+            except Exception:
+                pass
+        try:
+            sfx_files = resolve_sfx_files(p)
+        except Exception as e:
+            raise RuntimeError(f"[CensorWords] {e}") from e
+
+        try:
+            censored, report = censor_words_render(
+                source, segments, stems, sfx_files, _work_root(),
+                sfx_volume=sfx_volume, duck_original=duck_original,
+                pad_ms=pad_ms, sfx_fit=sfx_fit, seed=sfx_seed,
+            )
+        except Exception as e:
+            raise RuntimeError(f"[CensorWords] {e}") from e
+        return {"ui": {"text": [report]}, "result": (censored, report)}
 
 # ----- from shorts_nodes.py -----
 import json
@@ -764,6 +865,7 @@ NODE_CLASS_MAPPINGS = {
     "TranscriptEditorNorfmare": TranscriptEditorNorfmare,
     "ChatbotPromptNorfmare": ChatbotPromptNorfmare,
     "ChatbotEditNorfmare": ChatbotEditNorfmare,
+    "CensorWordsNorfmare": CensorWordsNorfmare,
     "SilenceFromTranscriptNorfmare": SilenceFromTranscriptNorfmare,
     "ParseMarkupNorfmare": ParseMarkupNorfmare,
     "SerializeMarkupNorfmare": SerializeMarkupNorfmare,
@@ -783,6 +885,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TranscriptEditorNorfmare": "Transcript Editor (Norfmare)",
     "ChatbotPromptNorfmare": "Chatbot Prompt (Norfmare)",
     "ChatbotEditNorfmare": "Chatbot Edit (Norfmare)",
+    "CensorWordsNorfmare": "Censor Words (Norfmare)",
     "SilenceFromTranscriptNorfmare": "Silence From Transcript (Norfmare)",
     "ParseMarkupNorfmare": "Parse Markup (Norfmare)",
     "SerializeMarkupNorfmare": "Serialize Markup (Norfmare)",

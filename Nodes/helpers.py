@@ -5,9 +5,21 @@ import json
 import random
 import glob
 import torch
-import torchaudio
-import soundfile as sf
 import numpy as np
+
+# torchaudio and soundfile are used only by the audio helpers below. They are
+# imported softly so that a half-installed environment (e.g. requirements not
+# pip-installed) never takes the whole node pack down at import time. Image-only
+# nodes keep working; audio nodes raise a clear, actionable error at run time.
+try:
+    import torchaudio
+except Exception:
+    torchaudio = None
+
+try:
+    import soundfile as sf
+except Exception:
+    sf = None
 from PIL import Image, ImageOps
 import sys
 import subprocess
@@ -45,20 +57,34 @@ def _list_files(folder_path, extensions):
     )
 
 def _load_audio_file(path):
-    try:
-        waveform, sample_rate = torchaudio.load(path)
-        return waveform, int(sample_rate)
-    except Exception:
+    if torchaudio is not None:
+        try:
+            waveform, sample_rate = torchaudio.load(path)
+            return waveform, int(sample_rate)
+        except Exception:
+            pass
+    if sf is not None:
         data, sample_rate = sf.read(path, always_2d=True, dtype="float32")
         data = data.T
         waveform = torch.from_numpy(np.ascontiguousarray(data))
         return waveform, int(sample_rate)
+    raise RuntimeError(
+        "Loading audio needs 'torchaudio' or 'soundfile', but neither is "
+        "installed in this ComfyUI Python. Run: "
+        "pip install -r requirements.txt (into ComfyUI's own Python)."
+    )
 
 def _save_audio_file(path, waveform, sample_rate):
     arr = waveform.detach().cpu().numpy()
     if arr.ndim == 2:
         arr = arr.T
     arr = np.ascontiguousarray(arr, dtype=np.float32)
+    if sf is None:
+        raise RuntimeError(
+            "Saving audio needs 'soundfile', which is not installed in this "
+            "ComfyUI Python. Run: pip install -r requirements.txt "
+            "(into ComfyUI's own Python)."
+        )
     sf.write(path, arr, int(sample_rate))
 
 def _load_image_as_tensor(filepath):
@@ -87,6 +113,12 @@ def _audio_to_mono_16k_numpy(audio):
     if waveform.shape[0] > 1:
         waveform = waveform.mean(dim=0, keepdim=True)
     if sample_rate != 16000:
+        if torchaudio is None:
+            raise RuntimeError(
+                "Resampling audio to 16 kHz needs 'torchaudio', which is not "
+                "installed in this ComfyUI Python. Run: "
+                "pip install -r requirements.txt (into ComfyUI's own Python)."
+            )
         resampler = torchaudio.transforms.Resample(sample_rate, 16000)
         waveform = resampler(waveform)
     return waveform.squeeze(0).numpy().astype(np.float32)
@@ -179,11 +211,15 @@ def _preview_payload_for_file(abs_path):
         return None
 
 def _is_installed(module_name):
+    # Catch *any* exception, not just ImportError: on Windows, importing a
+    # module whose native CUDA DLLs are missing/mismatched raises OSError
+    # (WinError 126), not ImportError. Treating that as "not usable" here keeps
+    # a broken CUDA runtime from crashing the whole pack at import time.
     try:
         import importlib
         importlib.import_module(module_name)
         return True
-    except ImportError:
+    except Exception:
         return False
 
 def _pip_install(packages, label=""):
@@ -252,8 +288,17 @@ def _register_nvidia_dll_dirs():
         print(f"[Norfmare] DLL dir registration skipped: {e}")
     return registered
 
-_FW_INSTALL_OK = _ensure_faster_whisper()
-_NVIDIA_DLL_DIRS = _register_nvidia_dll_dirs()
+try:
+    _FW_INSTALL_OK = _ensure_faster_whisper()
+except Exception as e:
+    print(f"[Norfmare] faster-whisper setup skipped: {e}")
+    _FW_INSTALL_OK = False
+
+try:
+    _NVIDIA_DLL_DIRS = _register_nvidia_dll_dirs()
+except Exception as e:
+    print(f"[Norfmare] NVIDIA DLL dir registration skipped: {e}")
+    _NVIDIA_DLL_DIRS = []
 if _NVIDIA_DLL_DIRS:
     print(f"[Norfmare] Registered NVIDIA DLL dirs: {len(_NVIDIA_DLL_DIRS)} folder(s)")
 
@@ -261,7 +306,7 @@ try:
     from faster_whisper import WhisperModel as _WhisperModel
     _FASTER_WHISPER_AVAILABLE = True
     _FASTER_WHISPER_IMPORT_ERROR = None
-except ImportError as e:
+except Exception as e:
     _FASTER_WHISPER_AVAILABLE = False
     _FASTER_WHISPER_IMPORT_ERROR = e
     _WhisperModel = None
@@ -269,7 +314,7 @@ except ImportError as e:
 _WHISPER_MODEL_CACHE = {}
 def _get_whisper_model(model_size, device, compute_type):
     if not _FASTER_WHISPER_AVAILABLE:
-        raise RuntimeError("TimecodedTranscribe could not load faster-whisper.\nAuto-install was attempted but failed. Try installing manually:\n    python -m pip install faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12==9.*\nOriginal import error: {_FASTER_WHISPER_IMPORT_ERROR}")
+        raise RuntimeError(f"TimecodedTranscribe could not load faster-whisper.\nAuto-install was attempted but failed. Try installing manually:\n    python -m pip install faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12==9.*\nOriginal import error: {_FASTER_WHISPER_IMPORT_ERROR}")
     key = (model_size, device, compute_type)
     if key not in _WHISPER_MODEL_CACHE:
         _WHISPER_MODEL_CACHE[key] = _WhisperModel(model_size, device=device, compute_type=compute_type)

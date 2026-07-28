@@ -19,8 +19,14 @@ import os
 import shutil
 import subprocess
 
+import numpy as np
 import torch
 import torchaudio
+
+try:
+    import soundfile as sf
+except Exception:
+    sf = None
 
 try:
     import folder_paths
@@ -87,23 +93,47 @@ class SaveAudioNorfmare:
                 max_n = max(max_n, int(digits))
         return max_n + 1
 
+    @staticmethod
+    def _sf_write(path, wf, sample_rate):
+        """soundfile expects [T, C]; wf arrives as [C, T]."""
+        arr = wf.detach().cpu().numpy()
+        if arr.ndim == 2:
+            arr = arr.T
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        sf.write(path, arr, int(sample_rate))
+
     def _write(self, wf, sample_rate, path, fmt):
-        """Write one [C, T] waveform. Returns the actual path written."""
+        """Write one [C, T] waveform. Returns the actual path written.
+        soundfile first (torchaudio.save requires torchcodec since
+        torchaudio 2.9 and fails on installs without it)."""
         fmt = fmt.lower()
 
         if fmt in ("wav", "flac"):
-            torchaudio.save(path, wf, sample_rate)
+            if sf is not None:
+                self._sf_write(path, wf, sample_rate)
+            else:
+                torchaudio.save(path, wf, sample_rate)
             return path
 
-        # mp3: try torchaudio first, fall back to ffmpeg, fall back to wav
-        try:
-            torchaudio.save(path, wf, sample_rate)
-            return path
-        except Exception:
-            pass
+        # mp3: soundfile (libsndfile >= 1.1 has mp3), then ffmpeg, then wav
+        if sf is not None:
+            try:
+                self._sf_write(path, wf, sample_rate)
+                return path
+            except Exception:
+                pass
+        else:
+            try:
+                torchaudio.save(path, wf, sample_rate)
+                return path
+            except Exception:
+                pass
 
         wav_tmp = os.path.splitext(path)[0] + ".__tmp__.wav"
-        torchaudio.save(wav_tmp, wf, sample_rate)
+        if sf is not None:
+            self._sf_write(wav_tmp, wf, sample_rate)
+        else:
+            torchaudio.save(wav_tmp, wf, sample_rate)
 
         if shutil.which("ffmpeg"):
             try:

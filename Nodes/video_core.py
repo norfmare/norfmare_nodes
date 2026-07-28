@@ -715,8 +715,16 @@ def run_whisper(
     compute_type: str = "float16",
     language: str | None = None,
     word_timestamps: bool = False,
+    vad_filter: bool = True,
+    condition_on_previous_text: bool = False,
 ) -> list[dict]:
     """Run faster-whisper and return a list of segment dicts.
+
+    vad_filter runs Silero VAD first so whisper only sees actual speech —
+    this kills the hallucinations on music/gameplay/silence ("Teksting av
+    Nicolai Winther", "Thanks for watching!"). condition_on_previous_text
+    off stops the stuck-repetition loops on messy audio. Timestamps stay
+    on the original timeline either way.
 
     Falls back to CPU/int8 if the requested device fails to initialise.
     Imported lazily so this module loads without faster-whisper present.
@@ -729,7 +737,13 @@ def run_whisper(
         # graceful fallback so a bad device/compute combo doesn't hard-crash
         model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
-    kwargs: dict[str, Any] = {"word_timestamps": word_timestamps}
+    kwargs: dict[str, Any] = {
+        "word_timestamps": word_timestamps,
+        "condition_on_previous_text": condition_on_previous_text,
+    }
+    if vad_filter:
+        kwargs["vad_filter"] = True
+        kwargs["vad_parameters"] = {"min_silence_duration_ms": 500}
     if language:
         kwargs["language"] = language
 
@@ -1540,3 +1554,218 @@ def _render_audio(ranges, work: Path, src_path: Path) -> MediaSource:
 def media_source_from_path(path: Path) -> MediaSource:
     """Public helper used by VideoLoader."""
     return _media_source_from_probe(path, ff.probe(path))
+
+# ======================= censor =======================
+import random
+
+
+DEFAULT_CENSOR_WORDS = """# one entry per line — lowercase substring match
+# (the report lists every hit, so overmatches are easy to spot and remove)
+# norwegian
+faen
+jævl
+helvete
+satan
+fitte
+kuk
+pikk
+dritt
+forbann
+# english
+fuck
+shit
+bitch
+cunt
+asshole
+motherfuck
+dick
+bastard
+whore
+pussy
+"""
+
+_SFX_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus"}
+_WORD_PUNCT = ".,!?;:…\"'`´«»()[]{}<>-–—*"
+
+
+def parse_censor_wordlist(text: str) -> list[str]:
+    """Wordlist widget text -> lowercase stems.
+
+    One entry per line (commas also work). '#' starts a comment.
+    """
+    stems: list[str] = []
+    for line in (text or "").splitlines():
+        line = line.split("#", 1)[0]
+        for tok in line.replace(",", " ").split():
+            t = tok.strip().lower()
+            if t and t not in stems:
+                stems.append(t)
+    return stems
+
+
+def resolve_sfx_files(path: Path) -> list[Path]:
+    """A file -> [that file]; a folder -> every audio file inside (sorted)."""
+    if path.is_file():
+        return [path]
+    if path.is_dir():
+        files = sorted(
+            p for p in path.iterdir()
+            if p.is_file() and p.suffix.lower() in _SFX_EXTS
+        )
+        if not files:
+            raise ValueError(
+                f"no audio files ({', '.join(sorted(_SFX_EXTS))}) in folder: {path}"
+            )
+        return files
+    raise ValueError(f"sfx path not found: {path}")
+
+
+def _norm_word(w: str) -> str:
+    return w.strip().strip(_WORD_PUNCT).lower()
+
+
+def collect_censor_hits(segments: list, stems: list[str]) -> tuple[list[dict], bool]:
+    """Scan a word-level transcript for stem matches.
+
+    Returns (hits, saw_words). Each hit: {"start","end","word","stem"}.
+    saw_words False means no segment carried word timestamps at all.
+    """
+    hits: list[dict] = []
+    saw_words = False
+    for seg in segments:
+        words = seg.get("words") if isinstance(seg, dict) else None
+        if not words:
+            continue
+        saw_words = True
+        for w in words:
+            try:
+                ws, we = float(w["start"]), float(w["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            norm = _norm_word(str(w.get("word", "")))
+            if not norm or we <= ws:
+                continue
+            stem = next((s for s in stems if s in norm), None)
+            if stem is not None:
+                hits.append({"start": ws, "end": we, "word": norm, "stem": stem})
+    hits.sort(key=lambda h: h["start"])
+    return hits, saw_words
+
+
+def _merge_censor_spans(hits: list[dict], pad_s: float, duration_s: float) -> list[dict]:
+    """Pad each hit and merge overlapping/adjacent spans."""
+    spans: list[dict] = []
+    for h in hits:
+        a = max(0.0, h["start"] - pad_s)
+        b = min(duration_s, h["end"] + pad_s)
+        if b <= a:
+            continue
+        if spans and a <= spans[-1]["end"] + 1e-3:
+            spans[-1]["end"] = max(spans[-1]["end"], b)
+            spans[-1]["words"].append(h["word"])
+        else:
+            spans.append({"start": a, "end": b, "words": [h["word"]]})
+    return spans
+
+
+def censor_words_render(
+    source: MediaSource,
+    segments: list,
+    stems: list[str],
+    sfx_files: list[Path],
+    work_root: Path,
+    *,
+    sfx_volume: float = 0.9,
+    duck_original: float = 0.0,
+    pad_ms: int = 60,
+    sfx_fit: str = "natural",
+    seed: int = 0,
+) -> tuple[MediaSource, str]:
+    """Mute wordlist hits and overlay a sound effect on each.
+
+    Video is stream-copied (untouched); only the audio is re-encoded. Nothing
+    is cut, so duration and all timecodes are preserved. Returns
+    (censored MediaSource, human-readable report). If nothing matches, the
+    original source is returned unchanged.
+    """
+    hits, saw_words = collect_censor_hits(segments, stems)
+    if not saw_words:
+        raise ValueError(
+            "the transcript has no word timestamps. Turn word_timestamps ON "
+            "in the Transcribe Video node and queue again — the censor needs "
+            "per-word timing to hit just the curse word."
+        )
+    if not hits:
+        return source, "# censor: no wordlist matches — audio passed through unchanged"
+
+    spans = _merge_censor_spans(hits, pad_ms / 1000.0, source.duration_s)
+    rng = random.Random(seed)
+    picks = [rng.choice(sfx_files) for _ in spans]
+
+    run_id = uuid.uuid4().hex[:8]
+    work = work_root / f"norfmare_censor_{run_id}"
+    work.mkdir(parents=True, exist_ok=True)
+
+    duck = max(0.0, min(1.0, float(duck_original)))
+    vol = max(0.0, float(sfx_volume))
+    fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+
+    parts: list[str] = []
+    main = [f"[0:a]{fmt}"]
+    for sp in spans:
+        main.append(
+            f"volume=enable='between(t,{sp['start']:.3f},{sp['end']:.3f})':volume={duck:.3f}"
+        )
+    parts.append(",".join(main) + "[main]")
+
+    for i, sp in enumerate(spans, start=1):
+        chain = [f"[{i}:a]{fmt}", f"volume={vol:.3f}"]
+        if sfx_fit == "trim_to_word":
+            d = (sp["end"] - sp["start"]) + 0.20
+            fade_at = max(0.0, d - 0.08)
+            chain.append(f"atrim=0:{d:.3f}")
+            chain.append(f"afade=t=out:st={fade_at:.3f}:d=0.08")
+        delay_ms = int(round(sp["start"] * 1000))
+        chain.append(f"adelay=delays={delay_ms}:all=1")
+        parts.append(",".join(chain) + f"[s{i}]")
+
+    mix_in = "[main]" + "".join(f"[s{i}]" for i in range(1, len(spans) + 1))
+    parts.append(
+        f"{mix_in}amix=inputs={len(spans) + 1}:duration=first:normalize=0[aout]"
+    )
+
+    script = work / "censor_filter.txt"
+    script.write_text(";\n".join(parts) + "\n", encoding="utf-8")
+
+    suf = source.path.suffix.lower()
+    if not source.has_video:
+        suf = ".wav"
+    elif suf in {".webm", ""}:
+        # webm can't carry aac; fall over to mkv which takes anything
+        suf = ".mkv"
+    out = work / ("censored" + suf)
+
+    ffbin = _require_binary("ffmpeg")
+    cmd = [ffbin, "-y", "-i", str(source.path)]
+    for pick in picks:
+        cmd += ["-i", str(pick)]
+    cmd += ["-filter_complex_script", str(script)]
+    if source.has_video:
+        cmd += [
+            "-map", "0:v:0", "-c:v", "copy",
+            "-map", "[aout]", "-c:a", "aac", "-b:a", "256k",
+            "-movflags", "+faststart",
+        ]
+    else:
+        cmd += ["-map", "[aout]", "-c:a", "pcm_s16le"]
+    cmd.append(str(out))
+    _run(cmd)
+
+    lines = [f"# censor: {len(hits)} word(s) muted in {len(spans)} span(s)"]
+    for sp, pick in zip(spans, picks):
+        lines.append(
+            f"{format_timecode(sp['start'])}-{format_timecode(sp['end'])}  "
+            + " ".join(sp["words"]) + f"  ->  {pick.name}"
+        )
+    report = "\n".join(lines)
+    return _media_source_from_probe(out, probe(out)), report

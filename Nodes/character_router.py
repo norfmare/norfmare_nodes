@@ -35,7 +35,21 @@ _MAX_SUBJECTS = 4
 
 
 def _clean_path(p):
-    return p.strip().strip('"').strip("'") if p else ""
+    """Strip whitespace and WRAPPING quote pairs only.
+
+    Explorer's copy-as-path wraps paths in double quotes and shells may wrap
+    them in either kind, so a matched pair around the whole string is noise.
+    An UNPAIRED quote is part of the path: Windows folders may legally end in
+    an apostrophe (e.g. ...Backgrounds/The Myth of 'Too Late'), and the old
+    unconditional strip("'") corrupted exactly that case, making the folder
+    invisible and every background lookup fail.
+    """
+    if not p:
+        return ""
+    p = p.strip()
+    while len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+        p = p[1:-1].strip()
+    return p
 
 
 def _parse_color(s):
@@ -80,6 +94,32 @@ def _collect_tags(folder, prefix):
         if tag:
             tags[tag] = os.path.join(folder, f)
     return tags, skipped
+
+
+_BINDING_CLAUSE = re.compile(
+    r"\bimages?\s*\d+\s+(?:is|=|:)\s*[A-Za-z0-9_]+\s*[,;.]?\s*", re.IGNORECASE)
+
+
+def _strip_binding(text, tags):
+    """Remove routing metadata so the TEXT ENCODER never sees it.
+
+    The tags must live in the prompt for this node to find them, but they are
+    addressing information, not scene description. Left in place, the encoder
+    reads 'indoormarius' as one subject and 'the thin bearded puppet man ...'
+    as a second, unrelated one -- and renders both. That is the two-Marius /
+    two-Haldis bug: it comes from double-naming in the POSITIVE prompt, so no
+    negative prompt and no CFG setting can reach it.
+
+    Strips 'image N is <tag>' clauses first, then any bare tag tokens left
+    loose in the body, then tidies the leading punctuation.
+    """
+    s = _BINDING_CLAUSE.sub("", text or "")
+    for t in sorted(set(tags or []), key=len, reverse=True):
+        s = re.sub(rf"\b{re.escape(t)}\b\s*[,;:]?\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^[\s;,.:\-]+", "", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    s = re.sub(r"\s+([,;.])", r"\1", s)
+    return s.strip()
 
 
 def _first_mention(tag, text_low):
@@ -147,8 +187,10 @@ class CharacterRouterNorfmare:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE", "STRING", "STRING", "INT")
-    RETURN_NAMES = ("subject_1", "subject_2", "subject_3", "subject_4", "background", "binding", "names", "count")
+    # clean_prompt is appended LAST on purpose: existing saved workflows keep
+    # their output slot alignment and simply gain a new socket.
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE", "STRING", "STRING", "INT", "STRING")
+    RETURN_NAMES = ("subject_1", "subject_2", "subject_3", "subject_4", "background", "binding", "names", "count", "clean_prompt")
     FUNCTION = "route"
     CATEGORY = "Norfmare/Characters"
 
@@ -163,8 +205,16 @@ class CharacterRouterNorfmare:
         bg_dir = _clean_path(backgrounds_path)
         text_low = (prompt_text or "").lower()
 
+        for label, d in (("characters", char_dir), ("backgrounds", bg_dir)):
+            if d and not os.path.isdir(d):
+                print(f"[CharacterRouterNorfmare] WARNING {label} folder does not exist: {d!r}")
+
         char_tags, char_skipped = _collect_tags(char_dir, char_prefix)
         bg_tags, bg_skipped = _collect_tags(bg_dir, bg_prefix)
+        if os.path.isdir(char_dir) and not char_tags:
+            print(f"[CharacterRouterNorfmare] WARNING characters folder has no usable '{char_prefix}*' images: {char_dir!r}")
+        if os.path.isdir(bg_dir) and not bg_tags:
+            print(f"[CharacterRouterNorfmare] WARNING backgrounds folder has no usable '{bg_prefix}*' images: {bg_dir!r}")
         for f in char_skipped:
             print(f"[CharacterRouterNorfmare] WARNING '{f}' in characters folder lacks prefix '{char_prefix}'; skipped")
         for f in bg_skipped:
@@ -217,8 +267,15 @@ class CharacterRouterNorfmare:
         bg_name = bg_hits[0][1] if (bg_hits and background is not None) else "none"
         print(f"[CharacterRouterNorfmare] characters {len(names)}: {names} | background: {bg_name} | ref {ref_width}x{ref_height} {resize_mode}")
 
+        all_tags = list(names) + ([bg_hits[0][1]] if (bg_hits and background is not None) else [])
+        clean_prompt = _strip_binding(prompt_text, all_tags)
+        removed = len(prompt_text or "") - len(clean_prompt)
+        if removed > 0:
+            print(f"[CharacterRouterNorfmare] clean_prompt: stripped {removed} chars of "
+                  f"routing text for the encoder ({len(all_tags)} tag(s))")
+
         return (subjects[0], subjects[1], subjects[2], subjects[3], background,
-                binding, ", ".join(names), len(names))
+                binding, ", ".join(names), len(names), clean_prompt)
 
 
 NODE_CLASS_MAPPINGS = {"CharacterRouterNorfmare": CharacterRouterNorfmare}
