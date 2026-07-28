@@ -1,0 +1,26 @@
+{
+  "dorkboy": {
+    "file": "dorkboy.png",
+    "anchor": "a small bedsheet-style ghost puppet draped in tattered pale blue-and-white cloth with a blank faceless surface, one small rip near the top with a little round eye peeking through and a torn mouth-hole below, brown wooden legs in striped socks and orange-brown boots",
+    "priority": 0,
+    "aliases": ["dork boy", "db", "the bedsheet ghost", "one-eyed ghost"]
+  },
+  "wizard": {
+    "file": "wizard.png",
+    "anchor": "a small floating blue ghost puppet with round black-rimmed glasses and a large floppy purple felt hat, no legs, its lower body trailing into wispy tendrils",
+    "priority": 5,
+    "aliases": ["the wizard", "tw", "blue wizard", "floating wizard"]
+  },
+  "happy_ghost": {
+    "file": "happy_ghost.png",
+    "anchor": "a golden-yellow fleece ghost with a wide stitched joyful smile and bright button eyes, no legs, a wispy tail",
+    "priority": 6,
+    "aliases": ["happy ghost", "golden ghost", "yellow ghost", "true"]
+  },
+  "sad_ghost": {
+    "file": "sad_ghost.png",
+    "anchor": "a deep navy-blue fleece ghost with a heavy downturned stitched mouth and weary drooping eyes, no legs, a wispy tail",
+    "priority": 7,
+    "aliases": ["sad ghost", "blue ghost", "navy ghost", "the liar"]
+  }
+}
